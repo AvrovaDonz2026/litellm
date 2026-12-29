@@ -69,6 +69,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
+from litellm.proxy.sso import missing_settings
 from litellm.secret_managers.main import (
     async_get_secret_str_with_env_fallback,
     get_secret_str_with_env_fallback,
@@ -2933,6 +2934,7 @@ def has_user_setup_sso() -> bool:
         or generic_client_id is not None
         or bool(saml_idp_metadata_url)
         or bool(saml_idp_metadata_xml)
+        or bool(os.getenv("OIDC_ISSUER"))
     )
 
 
@@ -3001,12 +3003,19 @@ def is_sso_provider_fully_configured(*, allow_secret_manager: bool = True) -> bo
         or _is_microsoft_ready(allow_secret_manager=allow_secret_manager)
         or _is_generic_oauth_ready()
         or _is_saml_ready()
+        or not missing_settings()
     )
 
 
 async def async_is_sso_provider_fully_configured() -> bool:
     """Async counterpart to ``is_sso_provider_fully_configured`` for request handlers."""
-    return _is_google_ready() or await _async_is_microsoft_ready() or _is_generic_oauth_ready() or _is_saml_ready()
+    return (
+        _is_google_ready()
+        or await _async_is_microsoft_ready()
+        or _is_generic_oauth_ready()
+        or _is_saml_ready()
+        or not missing_settings()
+    )
 
 
 def get_customer_user_header_from_mapping(user_id_mapping: object) -> list | None:

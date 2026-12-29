@@ -7,6 +7,7 @@ from typing import Final
 
 from fastapi import HTTPException
 
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import read_email_verified
 from litellm.repositories.user_repository import NewUserDefaults, UserRepository
@@ -21,7 +22,9 @@ def verified_email(claims: Mapping[str, object]) -> str | None:
         return None
     email: Final = value.strip().lower()
     local, _, domain = email.partition("@")
-    if not local or not domain or "@" in domain or len(email) > 320 or not email.isprintable() or " " in email:
+    if not local or not domain or "@" in domain:
+        return None
+    if len(email) > 320 or not email.isprintable() or " " in email:
         return None
     return email
 
@@ -39,8 +42,8 @@ def _initial_budget() -> float:
 def _role(claims: Mapping[str, object]) -> str:
     admin: Final = os.getenv("OIDC_ADMIN_GROUP", "").strip()
     groups: Final = claims.get("groups")
-    entries: Final = groups.split(",") if isinstance(groups, str) else groups
-    if admin and isinstance(entries, list) and any(isinstance(g, str) and g.strip() == admin for g in entries):
+    entries: Final = groups.split(",") if isinstance(groups, str) else as_object_list(groups) or ()
+    if admin and any(isinstance(g, str) and g.strip() == admin for g in entries):
         return LitellmUserRoles.PROXY_ADMIN.value
     return LitellmUserRoles.INTERNAL_USER.value
 
@@ -52,7 +55,7 @@ async def provision_user(claims: Mapping[str, object]) -> LiteLLM_UserTable:
     from litellm.redis.stores.auth_cache import AuthObject
 
     issuer, subject = claims.get("iss"), claims.get("sub")
-    if not isinstance(issuer, str) or not issuer.strip() or not isinstance(subject, str) or not subject.strip():
+    if not all(isinstance(value, str) and value.strip() for value in (issuer, subject)):
         raise HTTPException(400, "OIDC issuer and subject are required")
     client: Final = proxy_server.prisma_client
     if client is None:
@@ -82,7 +85,7 @@ async def provision_user(claims: Mapping[str, object]) -> LiteLLM_UserTable:
     if user.sso_user_id != user_id:
         raise HTTPException(403, "OIDC identity conflicts with an existing account")
 
-    metadata: Final = user.metadata or {}
+    metadata: Final = as_str_mapping(attribute_or_none(user, "metadata")) or {}
     team: Final = os.getenv("OIDC_DEFAULT_TEAM_ID", "").strip() if _TEAM_MARKER not in metadata else ""
     if team and team not in user.teams:
         await add_team_member(

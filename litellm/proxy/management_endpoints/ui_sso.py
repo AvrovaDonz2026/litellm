@@ -66,7 +66,13 @@ from litellm.constants import (
     MICROSOFT_USER_ID_ATTRIBUTE,
     MICROSOFT_USER_LAST_NAME_ATTRIBUTE,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    attribute_or_none,
+    decoded_json_object,
+    require_attributes,
+)
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -158,6 +164,7 @@ from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
     ema_assertion_retention_enabled,
     retain_sso_identity_assertion_for_ema,
 )
+from litellm.proxy.sso import missing_settings
 from litellm.proxy.utils import (
     PrismaClient,
     ProxyLogging,
@@ -1278,6 +1285,19 @@ async def _iap_dashboard_login(request: Request, return_to: str | None) -> Redir
     return response
 
 
+@router.get("/sso/login", include_in_schema=False)
+async def oidc_login(request: Request, return_to: str | None = None) -> Response:
+    if is_admin_ui_disabled():
+        return admin_ui_disabled()
+    if missing_settings():
+        raise HTTPException(503, "OIDC is not configured")
+    from litellm.proxy.sso.oidc import login
+
+    response: Final = await login(request)
+    _persist_return_to_cookie(response, return_to, request)
+    return response
+
+
 @router.get("/sso/key/generate", tags=["experimental"], include_in_schema=False)
 async def google_login(
     request: Request,
@@ -1314,6 +1334,9 @@ async def google_login(
     missing_env_vars: Final = show_missing_vars_in_env()
     if missing_env_vars is not None:
         return missing_env_vars
+
+    if not is_cli_sso_login and os.getenv("OIDC_ISSUER"):
+        return await oidc_login(request, return_to)
 
     allow_iap_login: Final = not is_cli_sso_login and user_custom_ui_sso_sign_in_handler is None
     if (
@@ -2680,10 +2703,51 @@ async def _sso_provider_callback(
     return None, None, None, None
 
 
+async def _oidc_callback(request: Request) -> Response:
+    from litellm.proxy.proxy_server import general_settings_view, master_key
+    from litellm.proxy.sso.oidc import STATE_COOKIE_NAME, verified_claims
+    from litellm.proxy.sso.users import provision_user, verified_email
+
+    if is_admin_ui_disabled():
+        return admin_ui_disabled()
+    if missing_settings() or not master_key:
+        raise HTTPException(503, "OIDC is not configured")
+    claims: Final = await verified_claims(request)
+    _check_dashboard_email_domain(verified_email(claims), require_email=True)
+    raw_mode: Final = general_settings_view().get("ui_access_mode")
+    mode: Final = raw_mode if isinstance(raw_mode, str) else as_str_mapping(raw_mode)
+    if isinstance(mode, Mapping) and mode.get("type") == "restricted_sso_group":
+        field: Final = mode.get("sso_group_jwt_field") or "groups"
+        groups: Final = as_object_list(claims.get(field)) if isinstance(field, str) else None
+        if not groups or mode.get("restricted_sso_group") not in groups:
+            raise HTTPException(403, "Required SSO group missing")
+    user: Final = await provision_user(claims)
+    if check_is_admin_only_access(mode or {}) and not has_admin_ui_access(user.user_role or ""):
+        raise HTTPException(403, "Dashboard access requires an administrator")
+    response: Final = await SSOAuthenticationHandler.dashboard_session(
+        request,
+        SSOUserDefinedValues(
+            user_id=user.user_id,
+            user_role=user.user_role,
+            user_email=user.user_email,
+            models=_CLI_SSO_USER_MODELS_ADAPTER.validate_python(attribute_or_none(user, "models")) or [],
+            max_budget=user.max_budget,
+            budget_duration=user.budget_duration,
+        ),
+        mode,
+        read_return_to_cookie(request),
+        None,
+    )
+    response.delete_cookie(STATE_COOKIE_NAME, path=urlparse(os.environ["OIDC_REDIRECT_URI"]).path, secure=True)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @router.get("/sso/callback", tags=["experimental"], include_in_schema=False)
 async def auth_callback(request: Request, state: str | None = None):
     """Verify login"""
-    verbose_proxy_logger.info("Starting SSO callback with state: %s", state)
+    if os.getenv("OIDC_ISSUER") and not (state and state.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:")):
+        return await _oidc_callback(request)
 
     oauth_error: Final = request.query_params.get("error")
     if oauth_error:
@@ -2697,8 +2761,6 @@ async def auth_callback(request: Request, state: str | None = None):
             + (f", error_description: {oauth_error_description}" if oauth_error_description else ""),
         )
 
-    # Check if this is a CLI login (state starts with our CLI prefix)
-    from litellm.constants import LITELLM_CLI_SESSION_TOKEN_PREFIX
     from litellm.proxy._types import LiteLLM_JWTAuth
     from litellm.proxy.proxy_server import (
         general_settings,
@@ -3618,7 +3680,9 @@ async def sso_readiness():
 
     # Determine which SSO provider is configured
     configured_provider = None
-    if google_client_id is not None:
+    if os.getenv("OIDC_ISSUER"):
+        configured_provider = "oidc"
+    elif google_client_id is not None:
         configured_provider = "google"
     elif microsoft_client_id is not None:
         configured_provider = "microsoft"
@@ -3634,7 +3698,7 @@ async def sso_readiness():
         }
 
     # Check required environment variables for the configured provider
-    missing_vars: Final = []
+    missing_vars: Final = list(missing_settings()) if configured_provider == "oidc" else []
 
     if configured_provider == "google":
         google_client_secret: Final = os.getenv("GOOGLE_CLIENT_SECRET", None)
@@ -4521,16 +4585,10 @@ class SSOAuthenticationHandler:
 
         from litellm.proxy.proxy_server import (
             general_settings,
-            generate_key_helper_fn,
-            master_key,
-            premium_user,
             proxy_logging_obj,
-            redis_usage_cache,
-            sso_flow_cache,
             user_api_key_cache,
         )
         from litellm.proxy.utils import get_prisma_client_or_throw
-        from litellm.types.proxy.ui_sso import ReturnedUITokenObject
 
         prisma_client: Final = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
 
@@ -4611,7 +4669,30 @@ class SSOAuthenticationHandler:
                 "Unable to map user identity to known values. 'user_defined_values' is None. File an issue - https://github.com/BerriAI/litellm/issues"
             )
 
-        verbose_proxy_logger.info("user_defined_values for creating ui key: %s", user_defined_values)
+        return await SSOAuthenticationHandler.dashboard_session(
+            request, user_defined_values, ui_access_mode, return_to, sso_assertion
+        )
+
+    @staticmethod
+    async def dashboard_session(
+        request: Request,
+        user_defined_values: SSOUserDefinedValues,
+        ui_access_mode: Mapping[str, object] | str | None,
+        return_to: str | None,
+        sso_assertion: SSOIdentityAssertion | None,
+    ) -> RedirectResponse:
+        from litellm.proxy.proxy_server import (
+            general_settings_view,
+            generate_key_helper_fn,
+            master_key,
+            premium_user,
+            redis_usage_cache,
+            sso_flow_cache,
+        )
+        from litellm.proxy.utils import get_prisma_client_or_throw
+
+        prisma_client: Final = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
+        user_email: Final = user_defined_values["user_email"]
 
         response: Final = await generate_key_helper_fn(
             llm_router=None,
@@ -4701,7 +4782,7 @@ class SSOAuthenticationHandler:
             user_role=session_user_role,
             login_method="sso",
             premium_user=premium_user,
-            auth_header_name=general_settings.get("litellm_key_header_name", "Authorization"),
+            auth_header_name=str(general_settings_view().get("litellm_key_header_name", "Authorization")),
             disabled_non_admin_personal_key_creation=disabled_non_admin_personal_key_creation,
             server_root_path=get_server_root_path(),
             password_reset_required=False,

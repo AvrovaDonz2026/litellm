@@ -5,8 +5,7 @@
 #   printf 'LITELLM_MASTER_KEY=sk-%s\nLITELLM_SALT_KEY=sk-%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
 #   LITELLM_ENV_FILE=.env docker compose up -d
 #
-# `docker compose up` runs the published image. From a checkout of the repo,
-# `docker compose up --build` builds from the repository root context instead.
+# `docker compose up --build` builds the fork from the repository root.
 # `docker compose --profile monitoring up -d` also starts Prometheus on 9090.
 #
 # The container reads the checkout-root .env, or LITELLM_ENV_FILE when set.
@@ -17,7 +16,7 @@
 # beyond local evaluation, pin the image to a specific release tag.
 services:
   litellm:
-    image: docker.litellm.ai/berriai/litellm:main-stable
+    image: litellm-oidc:local
     build:
       context: ../../..
       dockerfile: litellm/deploy/docker/Dockerfile
@@ -28,9 +27,9 @@ services:
     # The same image runs every component. The first word of `command` picks
     # it: proxy (default), gateway, backend, ui, migrations, metrics,
     # collector. See litellm/deploy/docker/README.md
-    # command: ["--config", "/app/config.yaml"]
-    # volumes:
-    #   - ./config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml"]
+    volumes:
+      - ../../../config.yaml:/app/config.yaml:ro
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set it in .env, see the header of this file}
       LITELLM_MIGRATION_DIR: /tmp/litellm-migrations

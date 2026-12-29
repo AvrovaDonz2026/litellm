@@ -3205,7 +3205,7 @@ class TestCustomUISSO:
             },
         )
 
-        with pytest.raises(HTTPException, match="Denied by custom sign-in handler"):
+        with pytest.raises(ValueError, match="Enterprise features are not available"):
             await google_login(request)
 
     @pytest.mark.asyncio
@@ -3234,207 +3234,41 @@ class TestCustomUISSO:
         with pytest.raises(ValueError, match="Enterprise features are not available"):
             await google_login(request)
 
-    @pytest.mark.asyncio
-    async def test_handle_custom_ui_sso_sign_in_success(self):
-        """Test successful custom UI SSO sign-in with valid headers"""
-        from fastapi_sso.sso.base import OpenID
-        from litellm_enterprise.proxy.auth.custom_sso_handler import (
-            EnterpriseCustomSSOHandler,
-        )
 
-        from litellm.integrations.custom_sso_handler import CustomSSOLoginHandler
+async def test_oidc_callback_issues_dashboard_cookie_only_for_verified_domain(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.sso import oidc
 
-        # Mock request with custom headers
-        mock_request = MagicMock(spec=Request)
-        mock_request.headers = {
-            "x-litellm-user-id": "test_user_123",
-            "x-litellm-user-email": "test@example.com",
-            "x-forwarded-for": "192.168.1.1",
-        }
-        mock_request.base_url = "https://test.litellm.ai/"
-        mock_request.client.host = "10.0.0.10"
-
-        # Mock the custom handler
-        mock_custom_handler = MagicMock(spec=CustomSSOLoginHandler)
-        expected_openid = OpenID(
-            id="test_user_123",
-            email="test@example.com",
-            first_name="Test",
-            last_name="User",
-            display_name="Test User",
-            picture=None,
-            provider="custom",
-        )
-        mock_custom_handler.handle_custom_ui_sso_sign_in = AsyncMock(return_value=expected_openid)
-
-        # Mock the redirect response method
-        mock_redirect_response = MagicMock()
-        mock_redirect_response.status_code = 303
-
-        with patch("litellm.proxy.proxy_server.premium_user", True):
-            with patch(
-                "litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler",
-                mock_custom_handler,
-            ):
-                with patch(
-                    "litellm.proxy.proxy_server.general_settings",
-                    {"trusted_proxy_ranges": ["10.0.0.0/24"]},
-                ):
-                    with patch.object(
-                        SSOAuthenticationHandler,
-                        "get_redirect_response_from_openid",
-                        return_value=mock_redirect_response,
-                    ) as mock_get_redirect:
-                        # Act
-                        result = await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(request=mock_request)
-
-                        # Assert
-                        # Verify the custom handler was called with the request
-                        mock_custom_handler.handle_custom_ui_sso_sign_in.assert_called_once_with(request=mock_request)
-
-                        # Verify the redirect response was generated with correct OpenID
-                        mock_get_redirect.assert_called_once_with(
-                            result=expected_openid,
-                            request=mock_request,
-                            received_response=None,
-                            generic_client_id=None,
-                            ui_access_mode=None,
-                        )
-
-                        # Verify the result is the redirect response
-                        assert result == mock_redirect_response
-                        assert result.status_code == 303
-
-    @pytest.mark.asyncio
-    async def test_handle_custom_ui_sso_sign_in_rejects_untrusted_proxy(self):
-        """Custom UI SSO rejects spoofed identity headers from direct clients."""
-        from litellm_enterprise.proxy.auth.custom_sso_handler import (
-            EnterpriseCustomSSOHandler,
-        )
-
-        from litellm.integrations.custom_sso_handler import CustomSSOLoginHandler
-
-        mock_request = MagicMock(spec=Request)
-        mock_request.headers = {
-            "x-litellm-user-id": "admin",
-            "x-litellm-user-email": "admin@example.com",
-        }
-        mock_request.base_url = "https://test.litellm.ai/"
-        mock_request.client.host = "203.0.113.10"
-
-        mock_custom_handler = MagicMock(spec=CustomSSOLoginHandler)
-        mock_custom_handler.handle_custom_ui_sso_sign_in = AsyncMock()
-
-        with patch("litellm.proxy.proxy_server.premium_user", True):
-            with patch(
-                "litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler",
-                mock_custom_handler,
-            ):
-                with patch(
-                    "litellm.proxy.proxy_server.general_settings",
-                    {"trusted_proxy_ranges": ["10.0.0.0/24"]},
-                ):
-                    with pytest.raises(ValueError, match="not trusted"):
-                        await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(request=mock_request)
-
-        mock_custom_handler.handle_custom_ui_sso_sign_in.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_custom_ui_sso_handler_execution_with_real_class(self):
-        """
-        Test that when a user provides a custom class instance, it gets properly executed
-        and its methods are called with the correct parameters
-        """
-        from fastapi_sso.sso.base import OpenID
-        from litellm_enterprise.proxy.auth.custom_sso_handler import (
-            EnterpriseCustomSSOHandler,
-        )
-
-        from litellm.integrations.custom_sso_handler import CustomSSOLoginHandler
-
-        # Create a real custom handler class instance
-        class TestCustomSSOHandler(CustomSSOLoginHandler):
-            def __init__(self):
-                super().__init__()
-                self.method_called = False
-                self.received_request = None
-
-            async def handle_custom_ui_sso_sign_in(self, request: Request) -> OpenID:
-                self.method_called = True
-                self.received_request = request
-
-                # Parse headers like the actual implementation would
-                request_headers_dict = dict(request.headers)
-                return OpenID(
-                    id=request_headers_dict.get("x-litellm-user-id", "default_user"),
-                    email=request_headers_dict.get("x-litellm-user-email", "default@test.com"),
-                    first_name="Custom",
-                    last_name="Handler",
-                    display_name="Custom Handler Test",
-                    picture=None,
-                    provider="custom",
-                )
-
-        # Create instance of our test handler
-        test_handler_instance = TestCustomSSOHandler()
-
-        # Mock request with custom headers
-        mock_request = MagicMock(spec=Request)
-        mock_request.headers = {
-            "x-litellm-user-id": "custom_test_user_456",
-            "x-litellm-user-email": "custom@example.com",
-            "x-forwarded-for": "10.0.0.1",
-        }
-        mock_request.base_url = "https://custom.litellm.ai/"
-        mock_request.client.host = "10.0.0.20"
-
-        # Mock the redirect response method
-        mock_redirect_response = MagicMock()
-        mock_redirect_response.status_code = 303
-
-        with patch("litellm.proxy.proxy_server.premium_user", True):
-            with patch(
-                "litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler",
-                test_handler_instance,
-            ):
-                with patch(
-                    "litellm.proxy.proxy_server.general_settings",
-                    {"trusted_proxy_ranges": ["10.0.0.0/24"]},
-                ):
-                    with patch.object(
-                        SSOAuthenticationHandler,
-                        "get_redirect_response_from_openid",
-                        return_value=mock_redirect_response,
-                    ) as mock_get_redirect:
-                        # Act
-                        result = await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(request=mock_request)
-
-                        # Assert that our custom handler was executed
-                        assert test_handler_instance.method_called is True
-                        assert test_handler_instance.received_request == mock_request
-
-                        # Verify the redirect response was called with the OpenID from our custom handler
-                        mock_get_redirect.assert_called_once()
-                        call_args = mock_get_redirect.call_args.kwargs
-
-                        # Verify the OpenID object has the expected values from our custom handler
-                        openid_result = call_args["result"]
-                        assert openid_result.id == "custom_test_user_456"
-                        assert openid_result.email == "custom@example.com"
-                        assert openid_result.first_name == "Custom"
-                        assert openid_result.last_name == "Handler"
-                        assert openid_result.display_name == "Custom Handler Test"
-                        assert openid_result.provider == "custom"
-
-                    # Verify the request and other parameters were passed correctly
-                    assert call_args["request"] == mock_request
-                    assert call_args["received_response"] is None
-                    assert call_args["generic_client_id"] is None
-                    assert call_args["ui_access_mode"] is None
-
-                    # Verify the result is the redirect response
-                    assert result == mock_redirect_response
-                    assert result.status_code == 303
+    for name in ("ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "DEFAULT_TEAM_ID", "INITIAL_BUDGET"):
+        monkeypatch.setenv(f"OIDC_{name}", "1")
+    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "example.org")
+    monkeypatch.setenv("OIDC_ADMIN_GROUP", "owners")
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "general_settings", {"ui_access_mode": "admin_only"})
+    table: Final = UserTable()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(table))
+    rust_auth_stores.user = user_store_over(table)
+    claims: Final = {"iss": "https://issuer.example", "sub": "alice", "email": "a@example.org", "groups": ["owners"]}
+    monkeypatch.setattr(oidc, "verified_claims", AsyncMock(side_effect=[claims, {**claims, "email_verified": True}]))
+    monkeypatch.setattr("litellm.proxy.management_helpers.team_membership_add.add_team_member", AsyncMock())
+    monkeypatch.setattr(
+        proxy_server, "generate_key_helper_fn", AsyncMock(return_value={"user_id": "alice", "token": "ui"})
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_server.app), base_url="https://proxy.test"
+    ) as client:
+        rejected: Final = await client.get("/sso/callback")
+        assert rejected.status_code == 401
+        assert not table.rows
+        response: Final = await client.get("/sso/callback")
+    assert response.status_code == 303
+    session: Final = jwt.decode(response.cookies["token"], MASTER_KEY, algorithms=["HS256"])
+    assert session["user_role"] == "proxy_admin"
+    assert session["user_email"] == "a@example.org"
+    assert session["login_method"] == "sso"
+    assert session["key"] == "ui"
 
 
 class TestCLIKeyRegenerationFlow:

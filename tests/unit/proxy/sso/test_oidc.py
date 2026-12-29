@@ -1,0 +1,213 @@
+import base64
+import hashlib
+import secrets
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import httpx2
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException, Request
+
+from litellm.proxy.sso.oidc import login, verified_claims
+
+ISSUER = "https://provider.test"
+CLIENT = "proxy-client"
+CALLBACK = "https://proxy.test/sso/callback"
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def request(query=None, cookie=None):
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "https",
+            "server": ("proxy.test", 443),
+            "path": "/sso/callback" if query else "/sso/login",
+            "query_string": urlencode(query or {}).encode(),
+            "headers": [(b"cookie", f"oidc_state={cookie}".encode())] if cookie else [],
+        }
+    )
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    secret = secrets.token_urlsafe(32)
+    for name, value in {
+        "ISSUER": ISSUER,
+        "CLIENT_ID": CLIENT,
+        "CLIENT_SECRET": secret,
+        "REDIRECT_URI": CALLBACK,
+    }.items():
+        monkeypatch.setenv(f"OIDC_{name}", value)
+    flow = {}
+
+    async def serve(transport, req):
+        if req.url.path == "/.well-known/openid-configuration":
+            document = {
+                "issuer": flow.get("discovery_issuer", ISSUER),
+                "authorization_endpoint": ISSUER + "/authorize",
+                "token_endpoint": ISSUER + "/token",
+                "jwks_uri": ISSUER + "/keys",
+                "id_token_signing_alg_values_supported": ["RS256"],
+            }
+        elif req.url.path == "/keys":
+            document = {"keys": [{**jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key(), as_dict=True), "kid": "one"}]}
+        elif req.method == "POST" and req.url.path == "/token":
+            flow["token_calls"] = flow.get("token_calls", 0) + 1
+            form = parse_qs(req.content.decode())
+            verifier = form["code_verifier"][0]
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+            assert challenge == flow["challenge"]
+            assert form["redirect_uri"] == [CALLBACK]
+            assert form["code"] == [flow["code"]]
+            assert req.headers["Authorization"] == "Basic " + base64.b64encode(f"{CLIENT}:{secret}".encode()).decode()
+            claims = {
+                "iss": ISSUER,
+                "sub": "alice",
+                "aud": CLIENT,
+                "iat": 1700000000,
+                "exp": 4102444800,
+                "nonce": flow["nonce"],
+                "email": "alice@example.test",
+                **flow.get("overrides", {}),
+            }
+            document = {
+                "id_token": jwt.encode(claims, flow.get("key", KEY), algorithm="RS256", headers={"kid": "one"}),
+                "access_token": secrets.token_urlsafe(),
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }
+        else:
+            raise AssertionError(f"Unexpected provider request {req.method} {req.url.path}")
+        return httpx2.Response(200, json=document, headers={"content-type": "application/json"})
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", serve)
+    return flow
+
+
+def _params(response):
+    location = urlsplit(response.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == ISSUER + "/authorize"
+    return {key: values[-1] for key, values in parse_qs(location.query).items()}
+
+
+def _cookie(response):
+    jar = SimpleCookie()
+    jar.load(response.headers["set-cookie"])
+    return jar["oidc_state"]
+
+
+def _authorize(flow, params):
+    flow["nonce"] = params["nonce"]
+    flow["challenge"] = params["code_challenge"]
+    return params["state"]
+
+
+async def _callback(code, state, cookie_value, **extra):
+    return await verified_claims(request(query={"code": code, "state": state, **extra}, cookie=cookie_value))
+
+
+async def test_login_callback_round_trip_returns_only_validated_id_token_claims(provider):
+    response = await login(request())
+    assert response.status_code == 302
+    params = _params(response)
+    assert params["response_type"] == "code"
+    assert params["client_id"] == CLIENT
+    assert params["redirect_uri"] == CALLBACK
+    assert "openid" in params["scope"].split()
+    assert params["code_challenge_method"] == "S256"
+    assert len(params["code_challenge"]) >= 43
+    assert params["state"] and params["nonce"]
+
+    morsel = _cookie(response)
+    assert morsel["path"] == "/sso/callback"
+    assert morsel["secure"] is True
+    assert morsel["httponly"] is True
+    assert morsel["samesite"].lower() == "lax"
+    assert 0 < int(morsel["max-age"]) <= 600
+
+    state = _authorize(provider, params)
+    code = secrets.token_urlsafe(16)
+    provider["code"] = code
+    claims = await _callback(code, state, morsel.value)
+    assert claims["sub"] == "alice"
+    assert claims["email"] == "alice@example.test"
+    assert claims["iss"] == ISSUER
+    assert claims["aud"] == CLIENT
+    assert claims["nonce"] == params["nonce"]
+    assert "access_token" not in claims
+    assert "token_type" not in claims
+    assert provider["token_calls"] == 1
+
+
+async def test_callback_rejects_missing_or_tampered_state_before_token_exchange(provider):
+    response = await login(request())
+    params = _params(response)
+    state = _authorize(provider, params)
+    morsel = _cookie(response)
+    value = morsel.value
+    tampered = value[:-1] + ("A" if value[-1] != "A" else "B")
+
+    with pytest.raises(HTTPException):
+        await _callback("code", state, tampered)
+    assert provider.get("token_calls", 0) == 0
+
+    with pytest.raises(HTTPException):
+        await verified_claims(request(query={"code": "code", "state": state}))
+
+    with pytest.raises(HTTPException):
+        await _callback("code", "different-state", value)
+    assert provider.get("token_calls", 0) == 0
+
+
+async def test_callback_rejects_provider_error_parameters(provider):
+    with pytest.raises(HTTPException):
+        await verified_claims(request(query={"error": "access_denied", "state": "state"}))
+
+
+async def test_login_rejects_discovery_issuer_mismatch(provider):
+    provider["discovery_issuer"] = "https://attacker.example"
+    with pytest.raises(HTTPException):
+        await login(request())
+
+
+async def test_login_rejects_insecure_redirect_uri_configuration(provider, monkeypatch):
+    monkeypatch.setenv("OIDC_REDIRECT_URI", "http://proxy.test/sso/callback")
+    with pytest.raises(HTTPException):
+        await login(request())
+
+
+async def test_login_rejects_missing_configuration(provider, monkeypatch):
+    monkeypatch.delenv("OIDC_CLIENT_SECRET")
+    with pytest.raises(HTTPException):
+        await login(request())
+
+
+async def test_callback_rejects_id_token_with_wrong_nonce(provider):
+    response = await login(request())
+    params = _params(response)
+    provider["nonce"] = "different-nonce"
+    provider["challenge"] = params["code_challenge"]
+    code = secrets.token_urlsafe(16)
+    provider["code"] = code
+
+    with pytest.raises(HTTPException):
+        await _callback(code, params["state"], _cookie(response).value)
+    assert provider["token_calls"] == 1
+
+
+async def test_callback_rejects_id_token_signed_by_untrusted_key(provider):
+    response = await login(request())
+    params = _params(response)
+    state = _authorize(provider, params)
+    provider["key"] = OTHER_KEY
+    code = secrets.token_urlsafe(16)
+    provider["code"] = code
+
+    with pytest.raises(HTTPException):
+        await _callback(code, state, _cookie(response).value)
+    assert provider["token_calls"] == 1
