@@ -3693,17 +3693,10 @@ class TestMCPDelegateAuthToUpstream:
         general_settings: Mapping[str, object] | None = None,
         master_key: str | None = "master-key-stub",
         custom_auth: Callable[[object, str], Awaitable[UserAPIKeyAuth]] | None = None,
-        enterprise: bool = False,
     ) -> None:
-        from fastapi import Request
 
         import litellm
-        import litellm.proxy.auth.user_api_key_auth as auth_module
         from litellm.proxy import proxy_server
-
-        async def enterprise_custom_auth(request: Request, api_key: str, user_custom_auth: object) -> object:
-            assert custom_auth is not None
-            return await custom_auth(request, api_key)
 
         cache: Final = AsyncMock()
         cache.async_get_cache = AsyncMock(return_value=None)
@@ -3721,7 +3714,6 @@ class TestMCPDelegateAuthToUpstream:
         }.items():
             monkeypatch.setattr(proxy_server, name, value)
         monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", False, raising=False)
-        monkeypatch.setattr(auth_module, "enterprise_custom_auth", enterprise_custom_auth if enterprise else None)
 
     @staticmethod
     async def _sign_in_through_the_proxy(
@@ -3730,7 +3722,6 @@ class TestMCPDelegateAuthToUpstream:
         general_settings: Mapping[str, object] | None = None,
         master_key: str | None = "master-key-stub",
         custom_auth: Callable[[object, str], Awaitable[UserAPIKeyAuth]] | None = None,
-        enterprise: bool = False,
         headers: Mapping[str, str] | None = None,
     ) -> UserAPIKeyAuth:
         from fastapi import Request
@@ -3743,7 +3734,6 @@ class TestMCPDelegateAuthToUpstream:
             general_settings=general_settings,
             master_key=master_key,
             custom_auth=custom_auth,
-            enterprise=enterprise,
         )
         raw_headers: Final = headers or {}
         request: Final = Request(
@@ -4073,25 +4063,19 @@ class TestMCPDelegateAuthToUpstream:
         assert not set(self._ALL_STDIO_IDS) & set(allowed), f"the {arm} arm must not list stdio servers"
 
     @pytest.mark.parametrize(
-        "custom_auth_result, enterprise, oauth2_proxy_headers, master_key, expected",
+        "custom_auth_result, oauth2_proxy_headers, master_key, expected",
         [
-            (UserAPIKeyAuth(team_id="t1"), False, None, "master-key-stub", _ALL_STDIO_IDS),
-            (UserAPIKeyAuth(token="hashed-token"), False, None, "master-key-stub", _ALL_STDIO_IDS),
-            (UserAPIKeyAuth(metadata={"tenant": "acme"}), False, None, "master-key-stub", _ALL_STDIO_IDS),
-            (UserAPIKeyAuth(team_id="t1"), True, None, "master-key-stub", _ALL_STDIO_IDS),
-            (UserAPIKeyAuth(token="hashed-token"), True, None, "master-key-stub", _ALL_STDIO_IDS),
-            (UserAPIKeyAuth(metadata={"tenant": "acme"}), True, None, "master-key-stub", _ALL_STDIO_IDS),
-            (None, False, ({"team_id": "x-team"}, {"x-team": "t1"}), "master-key-stub", _ALL_STDIO_IDS),
-            (None, False, ({"user_email": "x-email"}, {"x-email": "a@example.com"}), "master-key-stub", _ALL_STDIO_IDS),
-            (None, False, None, None, ["stdio-open-id"]),
+            (UserAPIKeyAuth(team_id="t1"), None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(token="hashed-token"), None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(metadata={"tenant": "acme"}), None, "master-key-stub", _ALL_STDIO_IDS),
+            (None, ({"team_id": "x-team"}, {"x-team": "t1"}), "master-key-stub", _ALL_STDIO_IDS),
+            (None, ({"user_email": "x-email"}, {"x-email": "a@example.com"}), "master-key-stub", _ALL_STDIO_IDS),
+            (None, None, None, ["stdio-open-id"]),
         ],
         ids=[
             "custom-auth-team-only",
             "custom-auth-token-only",
             "custom-auth-metadata-only",
-            "enterprise-custom-auth-team-only",
-            "enterprise-custom-auth-token-only",
-            "enterprise-custom-auth-metadata-only",
             "oauth2-proxy-team-only",
             "oauth2-proxy-email-only",
             "no-master-key",
@@ -4101,7 +4085,6 @@ class TestMCPDelegateAuthToUpstream:
         self,
         monkeypatch: pytest.MonkeyPatch,
         custom_auth_result: UserAPIKeyAuth | None,
-        enterprise: bool,
         oauth2_proxy_headers: tuple[Mapping[str, str], Mapping[str, str]] | None,
         master_key: str | None,
         expected: list[str],
@@ -4121,7 +4104,6 @@ class TestMCPDelegateAuthToUpstream:
             },
             master_key=master_key,
             custom_auth=None if custom_auth_result is None else custom_auth,
-            enterprise=enterprise,
             headers=None if oauth2_proxy_headers is None else oauth2_proxy_headers[1],
         )
 

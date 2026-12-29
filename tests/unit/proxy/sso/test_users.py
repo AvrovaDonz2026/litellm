@@ -11,6 +11,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import TeamMemberAddRequest
 from litellm.proxy.common_utils import auth_cache_invalidation_pubsub
 from litellm.proxy.management_endpoints import team_endpoints
+from litellm.proxy.sso import require_oidc_settings
 from litellm.proxy.sso.users import provision_user, verified_email
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over
 
@@ -71,6 +72,19 @@ def _row(user_id: str, email: str | None, sso_user_id: str | None = None) -> Lit
     )
 
 
+@pytest.fixture(autouse=True)
+def provider_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OIDC_ISSUER", "https://idp.example")
+    monkeypatch.setenv("OIDC_REDIRECT_URI", "https://proxy.example/sso/callback")
+    monkeypatch.setenv("OIDC_CLIENT_ID", "test")
+    monkeypatch.setenv("OIDC_CLIENT_SECRET", "test")
+    monkeypatch.delenv("PROXY_ADMIN_ID", raising=False)
+
+
+async def _provision(claims: Mapping[str, object]) -> LiteLLM_UserTable:
+    return await provision_user(claims, require_oidc_settings())
+
+
 async def test_verified_email_normalizes_and_rejects_invalid_values() -> None:
     assert verified_email(_claims()) == "alice@example.com"
     assert verified_email(_claims(email_verified="true")) == "alice@example.com"
@@ -91,22 +105,22 @@ async def test_first_login_provisions_stable_identity_with_initial_budget(
     table = _StoredUserTable()
     _wire(monkeypatch, table)
 
-    first = await provision_user(_claims())
+    first = await _provision(_claims())
     assert first.user_id == first.sso_user_id
     assert first.user_email == "alice@example.com"
     assert first.user_role == "internal_user"
     assert first.max_budget == 12.5
 
     monkeypatch.setenv("OIDC_INITIAL_BUDGET", "99")
-    second = await provision_user(_claims())
+    second = await _provision(_claims())
     assert second.user_id == first.user_id
     assert second.max_budget == 12.5
     assert len(table.rows) == 1
 
-    other_issuer = await provision_user(_claims(iss="https://other.example"))
+    other_issuer = await _provision(_claims(iss="https://other.example"))
     assert other_issuer.user_id != first.user_id
-    delimiter_left = await provision_user(_claims(iss="https://idp/a|b", sub="c"))
-    delimiter_right = await provision_user(_claims(iss="https://idp/a", sub="b|c"))
+    delimiter_left = await _provision(_claims(iss="https://idp/a|b", sub="c"))
+    delimiter_right = await _provision(_claims(iss="https://idp/a", sub="b|c"))
     assert delimiter_left.user_id != delimiter_right.user_id
 
 
@@ -118,7 +132,7 @@ async def test_concurrent_first_logins_share_one_identity_row(
     table = _StoredUserTable()
     _wire(monkeypatch, table)
 
-    first, second = await asyncio.gather(provision_user(_claims()), provision_user(_claims()))
+    first, second = await asyncio.gather(_provision(_claims()), _provision(_claims()))
     assert first.user_id == second.user_id
     assert first.sso_user_id == second.sso_user_id == first.user_id
     assert len(table.rows) == 1
@@ -132,13 +146,13 @@ async def test_verified_email_only_is_stored_and_unverified_email_never_overwrit
     table = _StoredUserTable()
     _wire(monkeypatch, table)
 
-    unverified = await provision_user(_claims(email_verified=False))
+    unverified = await _provision(_claims(email_verified=False))
     assert unverified.user_email is None
 
-    verified = await provision_user(_claims())
+    verified = await _provision(_claims())
     assert verified.user_email == "alice@example.com"
 
-    changed_unverified = await provision_user(_claims(email="mallory@example.com", email_verified=False))
+    changed_unverified = await _provision(_claims(email="mallory@example.com", email_verified=False))
     assert changed_unverified.user_email == "alice@example.com"
 
 
@@ -150,9 +164,10 @@ async def test_verified_email_owned_by_another_user_does_not_link_or_overwrite(
     table = _StoredUserTable(_row("local-owner", "victim@example.com"))
     _wire(monkeypatch, table)
 
-    provisioned = await provision_user(_claims(email="Victim@Example.com", email_verified=True))
+    provisioned = await _provision(_claims(email="Victim@Example.com", email_verified=True))
     assert provisioned.user_id != "local-owner"
     assert provisioned.user_email is None
+    assert len(table.first_lookups) == 1
     owner = table.row("local-owner")
     assert owner.user_email == "victim@example.com"
     assert owner.sso_user_id is None
@@ -168,16 +183,16 @@ async def test_groups_map_admin_role_without_substring_or_object_leakage(
     _wire(monkeypatch, table)
     claims = _claims()
 
-    promoted = await provision_user({**claims, "groups": "team-a, litellm-admins"})
+    promoted = await _provision({**claims, "groups": "team-a, litellm-admins"})
     assert promoted.user_role == "proxy_admin"
 
-    not_substring = await provision_user({**claims, "groups": ["not-litellm-admins"]})
+    not_substring = await _provision({**claims, "groups": ["not-litellm-admins"]})
     assert not_substring.user_role == "internal_user"
 
-    object_claim = await provision_user({**claims, "groups": [{"name": "litellm-admins"}]})
+    object_claim = await _provision({**claims, "groups": [{"name": "litellm-admins"}]})
     assert object_claim.user_role == "internal_user"
 
-    promoted_again = await provision_user({**claims, "groups": ["litellm-admins"]})
+    promoted_again = await _provision({**claims, "groups": ["litellm-admins"]})
     assert promoted_again.user_role == "proxy_admin"
     assert promoted_again.max_budget == 1
 
@@ -191,21 +206,21 @@ async def test_initial_budget_is_required_on_first_login_and_not_on_repeat(
 
     monkeypatch.delenv("OIDC_INITIAL_BUDGET", raising=False)
     with pytest.raises(HTTPException) as missing:
-        await provision_user(_claims())
-    assert missing.value.status_code == 500
+        await _provision(_claims())
+    assert missing.value.status_code == 503
     assert table.rows == []
 
     monkeypatch.setenv("OIDC_INITIAL_BUDGET", "-1")
     with pytest.raises(HTTPException):
-        await provision_user(_claims())
+        await _provision(_claims())
     assert table.rows == []
 
     monkeypatch.setenv("OIDC_INITIAL_BUDGET", "7")
-    created = await provision_user(_claims())
+    created = await _provision(_claims())
     assert created.max_budget == 7
 
     monkeypatch.delenv("OIDC_INITIAL_BUDGET", raising=False)
-    repeated = await provision_user(_claims())
+    repeated = await _provision(_claims())
     assert repeated.max_budget == 7
 
 
@@ -236,14 +251,14 @@ async def test_failed_default_team_admission_is_retried_without_resetting_budget
     claims = _claims()
 
     with pytest.raises(RuntimeError):
-        await provision_user(claims)
+        await _provision(claims)
     failed_row = table.rows[0]
     assert failed_row.max_budget == 10
     assert failed_row.teams == []
     assert "oidc_default_team_id" not in (failed_row.metadata or {})
 
     monkeypatch.setenv("OIDC_INITIAL_BUDGET", "50")
-    retried = await provision_user(claims)
+    retried = await _provision(claims)
     assert calls == [(failed_row.user_id, "team-1"), (failed_row.user_id, "team-1")]
     assert retried.teams == ["team-1"]
     assert retried.max_budget == 10
@@ -251,7 +266,7 @@ async def test_failed_default_team_admission_is_retried_without_resetting_budget
     assert retried.metadata["oidc_default_team_id"] == "team-1"
 
     monkeypatch.setenv("OIDC_DEFAULT_TEAM_ID", "team-2")
-    repeated = await provision_user(claims)
+    repeated = await _provision(claims)
     assert calls == [(failed_row.user_id, "team-1"), (failed_row.user_id, "team-1")]
     assert repeated.teams == ["team-1"]
     assert repeated.max_budget == 10
@@ -265,11 +280,11 @@ async def test_identity_collision_with_another_sso_id_is_rejected(
     table = _StoredUserTable()
     _wire(monkeypatch, table)
 
-    created = await provision_user(_claims())
+    created = await _provision(_claims())
     await table.update(where={"user_id": created.user_id}, data={"sso_user_id": "someone-else"})
 
     with pytest.raises(HTTPException) as collision:
-        await provision_user(_claims())
+        await _provision(_claims())
     assert collision.value.status_code == 403
     assert table.row(created.user_id).sso_user_id == "someone-else"
 
@@ -282,11 +297,63 @@ async def test_invalid_claims_and_missing_database_fail_closed(
 
     for invalid in ({}, {"iss": "https://idp.example"}, {"iss": 1, "sub": "subject-1"}, {"iss": "x", "sub": "   "}):
         with pytest.raises(HTTPException) as bad_claim:
-            await provision_user(invalid)
+            await _provision(invalid)
         assert bad_claim.value.status_code == 400
     assert table.rows == []
 
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     with pytest.raises(HTTPException) as no_database:
-        await provision_user(_claims())
+        await _provision(_claims())
     assert no_database.value.status_code == 503
+
+
+@pytest.mark.parametrize("role", ["internal_user_view_only", "proxy_admin_view_only", "proxy_admin"])
+async def test_manual_role_survives_login_without_admin_group(monkeypatch: pytest.MonkeyPatch, role: str) -> None:
+    monkeypatch.delenv("OIDC_ADMIN_GROUP", raising=False)
+    monkeypatch.setenv("OIDC_INITIAL_BUDGET", "3")
+    table: Final = _StoredUserTable()
+    _wire(monkeypatch, table)
+    user: Final = await _provision(_claims())
+    await table.update({"user_id": user.user_id}, {"user_role": role})
+    assert (await _provision(_claims())).user_role == role
+    if role.endswith("_view_only"):
+        monkeypatch.setenv("OIDC_ADMIN_GROUP", "admins")
+        assert (await _provision(_claims(groups=["admins"]))).user_role == role
+    monkeypatch.setenv("PROXY_ADMIN_ID", user.user_id)
+    assert (await _provision(_claims())).user_role == "proxy_admin"
+
+
+async def test_concurrent_team_join_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException
+
+    monkeypatch.setenv("OIDC_INITIAL_BUDGET", "3")
+    monkeypatch.setenv("OIDC_DEFAULT_TEAM_ID", "team")
+    table: Final = _StoredUserTable()
+    _wire(monkeypatch, table)
+    joined: Final = asyncio.Event()
+    started: Final = asyncio.Event()
+
+    async def join(*, data: TeamMemberAddRequest, user_api_key_dict: object) -> None:
+        if started.is_set():
+            joined.set()
+            raise ProxyException(
+                message="duplicate", type=ProxyErrorTypes.team_member_already_in_team, param="member", code="400"
+            )
+        started.set()
+        await joined.wait()
+
+    monkeypatch.setattr(team_endpoints, "team_member_add", join)
+    first, second = await asyncio.gather(_provision(_claims()), _provision(_claims()))
+    assert first.user_id == second.user_id
+    assert first.metadata == second.metadata == {"oidc_default_team_id": "team"}
+
+
+@pytest.mark.parametrize("groups", ["team, admins ", ["team", " admins ", 7]])
+async def test_nested_group_claim_assigns_role(monkeypatch: pytest.MonkeyPatch, groups: object) -> None:
+    monkeypatch.setenv("OIDC_ADMIN_GROUP", "admins")
+    monkeypatch.setenv("OIDC_INITIAL_BUDGET", "1")
+    _wire(monkeypatch, _StoredUserTable())
+    user: Final = await provision_user(
+        _claims(access={"groups": groups}), require_oidc_settings(), group_field="access.groups"
+    )
+    assert user.user_role == "proxy_admin"

@@ -301,6 +301,10 @@ from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import lru_cache, partial
 
+from fastapi.exception_handlers import http_exception_handler
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.websockets import WebSocketState
+
 import litellm
 import litellm._redis
 from litellm import Router
@@ -335,7 +339,6 @@ from litellm.constants import (
     MONTHLY_SPEND_REPORT_JOB_ID,
     PROMETHEUS_FALLBACK_STATS_JOB_ID,
     PROMETHEUS_FALLBACK_STATS_SEND_TIME_HOURS,
-    PROXY_BATCH_POLLING_ENABLED,
     PROXY_BATCH_POLLING_INTERVAL,
     PROXY_BATCH_WRITE_AT,
     PROXY_BUDGET_RESCHEDULER_MAX_TIME,
@@ -388,6 +391,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.live import parse_live_session_start
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.proxy import tracing_endpoints
 from litellm.proxy._experimental.mcp_server.byok_credential_cache import byok_credential_cache
 from litellm.proxy._experimental.mcp_server.catalog import public_catalog_operation
 from litellm.proxy._experimental.mcp_server.stdio_gate import MCP_STDIO_ENABLED_ENV_VAR, is_mcp_stdio_flag_key
@@ -795,54 +799,16 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
     parse_team_metadata_schema,
 )
 from litellm.proxy.memory.memory_endpoints import router as memory_router
-from litellm.proxy.middleware.billable_request_metrics_middleware import (
-    BillableRequestMetricsMiddleware,
-    BillingRecorder,
-)
-from litellm.proxy.middleware.budget_reservation_release_middleware import (
-    BudgetReservationReleaseMiddleware,
-)
-from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
-from litellm.proxy.plugin_routes import (
-    register_plugins_from_config,
-)
-from litellm.proxy.plugin_routes import (
-    router as plugin_router,
-)
-from litellm.proxy.spend_tracking.spend_event_producer import (
-    CollectorSettings,
-    SpendEventProducer,
-    build_spend_event_producer,
-)
-from litellm.proxy.telemetry.endpoints import router as telemetry_router
-from litellm.proxy.telemetry.middleware import TelemetryMiddleware
-from litellm.proxy.telemetry.runtime import TelemetryRuntime
-from litellm.proxy.telemetry.settings import describe_errors as describe_telemetry_errors
-from litellm.proxy.telemetry.settings import load_settings as load_telemetry_settings
-from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
-
-try:
-    from litellm.proxy.enterprise_billing.billing_metrics import (
-        build_billing_metrics_recorder as _build_billing_metrics_recorder,
-    )
-    from litellm.proxy.enterprise_billing.billing_metrics import (
-        shutdown_billing_metrics_recorder as _shutdown_billing_metrics_recorder,
-    )
-
-    build_billing_metrics_recorder: Callable[..., BillingRecorder | None] | None = _build_billing_metrics_recorder
-    shutdown_billing_metrics_recorder: Callable[[], None] | None = _shutdown_billing_metrics_recorder
-except ImportError:
-    build_billing_metrics_recorder = None
-    shutdown_billing_metrics_recorder = None
-from fastapi.exception_handlers import http_exception_handler
-from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.websockets import WebSocketState
-
-from litellm.proxy import tracing_endpoints
 from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlMiddleware,
     admission_control_state,
     get_admission_control_settings,
+)
+from litellm.proxy.middleware.billable_request_metrics_middleware import (
+    BillableRequestMetricsMiddleware,
+)
+from litellm.proxy.middleware.budget_reservation_release_middleware import (
+    BudgetReservationReleaseMiddleware,
 )
 from litellm.proxy.middleware.gzip_middleware import GZipBufferedResponseMiddleware
 from litellm.proxy.middleware.in_flight_requests_middleware import (
@@ -853,6 +819,7 @@ from litellm.proxy.middleware.per_request_root_path_middleware import (
     get_server_root_paths,
 )
 from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
+from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
 from litellm.proxy.middleware.relative_slash_redirect_middleware import RelativeSlashRedirectMiddleware
 from litellm.proxy.middleware.request_size_limit_middleware import (
     RequestSizeLimitMiddleware,
@@ -879,6 +846,12 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     router as pass_through_router,
+)
+from litellm.proxy.plugin_routes import (
+    register_plugins_from_config,
+)
+from litellm.proxy.plugin_routes import (
+    router as plugin_router,
 )
 from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit
 from litellm.proxy.public_endpoints import router as public_endpoints_router
@@ -916,10 +889,20 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     record_spend_counter_value,
     spend_counter_batch_scope,
 )
+from litellm.proxy.spend_tracking.spend_event_producer import (
+    CollectorSettings,
+    SpendEventProducer,
+    build_spend_event_producer,
+)
 from litellm.proxy.spend_tracking.spend_management_endpoints import (
     router as spend_management_router,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.telemetry.endpoints import router as telemetry_router
+from litellm.proxy.telemetry.middleware import TelemetryMiddleware
+from litellm.proxy.telemetry.runtime import TelemetryRuntime
+from litellm.proxy.telemetry.settings import describe_errors as describe_telemetry_errors
+from litellm.proxy.telemetry.settings import load_settings as load_telemetry_settings
 from litellm.proxy.tracing_runtime import manage_tracing
 from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.proxy.ui_crud_endpoints.latest_release_endpoints import (
@@ -989,6 +972,7 @@ from litellm.secret_managers.main import (
     str_to_bool,
 )
 from litellm.tracing.config import is_lens_tracing_enabled
+from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingArgs
 from litellm.types.llms.anthropic import (
     AnthropicMessagesRequest,
@@ -1082,30 +1066,6 @@ from fastapi.routing import APIRouter
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.security.api_key import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
-
-# import enterprise folder
-enterprise_router = APIRouter()
-try:
-    # when using litellm cli
-    from litellm.proxy import enterprise
-except Exception:
-    # when using litellm docker image
-    try:
-        import enterprise
-    except Exception:
-        pass
-
-###################
-# Import enterprise routes
-try:
-    from litellm_enterprise.proxy.enterprise_routes import router as _enterprise_router
-    from litellm_enterprise.proxy.proxy_server import EnterpriseProxyConfig
-
-    enterprise_router = _enterprise_router
-    enterprise_proxy_config: EnterpriseProxyConfig | None = EnterpriseProxyConfig()
-except ImportError:
-    enterprise_proxy_config = None
-###################
 
 server_root_path: Final = get_server_root_path()
 _license_check = LicenseCheck()
@@ -1201,7 +1161,6 @@ def cleanup_router_config_variables():
         user_custom_key_update, \
         user_custom_key_policy, \
         user_custom_sso, \
-        user_custom_ui_sso_sign_in_handler, \
         use_background_health_checks, \
         use_shared_health_check, \
         health_check_interval, \
@@ -1221,7 +1180,6 @@ def cleanup_router_config_variables():
     TEAM_METADATA_VALIDATOR_REGISTRY.set(None)
     TEAM_METADATA_SCHEMA_REGISTRY.set(())
     user_custom_sso = None
-    user_custom_ui_sso_sign_in_handler = None
     use_background_health_checks = None
     use_shared_health_check = None
     health_check_interval = None
@@ -1308,11 +1266,6 @@ async def proxy_shutdown_event(worker_heartbeat: ProxyWorkerHeartbeat | None = N
 
     if db_writer_client is not None:
         await db_writer_client.close()
-
-    # final flush of billable-request counts: without it, up to one export
-    # interval of enterprise billing data is dropped on every restart
-    if shutdown_billing_metrics_recorder is not None:
-        shutdown_billing_metrics_recorder()
 
     if "litellm.integrations.langfuse.langfuse_sdk" in sys.modules:
         try:
@@ -2752,27 +2705,6 @@ app.add_middleware(PrometheusAuthMiddleware)
 # proxy_shutdown_event could flush and stop the exporter underneath it.
 app.add_middleware(
     BillableRequestMetricsMiddleware,
-    # Factory, not an instance: the recorder is resolved on the first request so
-    # it sees premium_user and the billing env vars AFTER proxy_startup_event has
-    # loaded the YAML config's environment_variables. Building it here at import
-    # time would permanently capture recorder=None for YAML-configured
-    # deployments. The lambda reads the module globals at call time.
-    recorder_factory=lambda: (
-        build_billing_metrics_recorder(
-            premium=premium_user,
-            # Read from the license check, not the premium_user_data module
-            # global: that global is bound once at import and goes stale when
-            # the license arrives via the YAML config's environment_variables.
-            license_data=_license_check.airgapped_license_data,
-            litellm_version=version,
-        )
-        if build_billing_metrics_recorder is not None
-        else None
-    ),
-    # Unlike the billing recorder this is not license-gated: the admin UI must
-    # report SGR on any deployment. Gated only on a database being configured,
-    # since without one the fold would never be drained. Read at call time, so
-    # it sees prisma_client as of the first request rather than import time.
     sink_factory=lambda: gateway_request_accumulator if prisma_client is not None else None,
 )
 telemetry_runtime: Final = TelemetryRuntime()
@@ -2954,7 +2886,6 @@ _cp_no_redis_warning_emitted: bool = False
 user_custom_key_update = None
 user_custom_key_policy = None
 user_custom_sso = None
-user_custom_ui_sso_sign_in_handler = None
 use_background_health_checks = None
 use_shared_health_check = None
 use_queue = False
@@ -6441,7 +6372,6 @@ class ProxyConfig:
             user_custom_key_update, \
             user_custom_key_policy, \
             user_custom_sso, \
-            user_custom_ui_sso_sign_in_handler, \
             use_background_health_checks, \
             use_shared_health_check, \
             health_check_interval, \
@@ -7026,15 +6956,8 @@ class ProxyConfig:
             if custom_sso is not None:
                 user_custom_sso = get_instance_fn(value=custom_sso, config_file_path=config_file_path)
 
-            custom_ui_sso_sign_in_handler: Final = general_settings.get("custom_ui_sso_sign_in_handler", None)
-            if custom_ui_sso_sign_in_handler is not None:
-                user_custom_ui_sso_sign_in_handler = get_instance_fn(
-                    value=custom_ui_sso_sign_in_handler,
-                    config_file_path=config_file_path,
-                )
-
-            if enterprise_proxy_config is not None:
-                await enterprise_proxy_config.load_enterprise_config(general_settings)
+            if general_settings.get("custom_ui_sso_sign_in_handler") is not None:
+                raise ValueError("custom_ui_sso_sign_in_handler is unavailable in this build")
 
             ## pass through endpoints
             if general_settings.get("pass_through_endpoints", None) is not None:
@@ -11274,66 +11197,6 @@ class ProxyStartupEvent:
                         "Invalid maximum_spend_logs_retention_interval value: %r", retention_interval
                     )
             proxy_config.record_cleanup_schedule_attempt(cleanup_settings)
-        ### CHECK BATCH COST ###
-        if llm_router is not None and PROXY_BATCH_POLLING_ENABLED:
-            try:
-                from litellm_enterprise.proxy.common_utils.check_batch_cost import (
-                    CheckBatchCost,
-                )
-
-                check_batch_cost_job: Final = CheckBatchCost(
-                    proxy_logging_obj=proxy_logging_obj,
-                    prisma_client=prisma_client,
-                    llm_router=llm_router,
-                    track_unmanaged_batch_cost=general_settings.get("track_unmanaged_batch_cost", False),
-                )
-                await check_batch_cost_job.confirm_batch_processed_support()
-                scheduler.add_job(
-                    check_batch_cost_job.check_batch_cost,
-                    "interval",
-                    seconds=proxy_batch_polling_interval + random.randint(0, 30),  # Add small random offset
-                    # REMOVED jitter parameter - major cause of memory leak
-                    id="check_batch_cost_job",
-                    replace_existing=True,
-                    misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
-                )
-                verbose_proxy_logger.info("Batch cost check job scheduled successfully")
-
-            except Exception as e:
-                verbose_proxy_logger.debug("Failed to setup batch cost checking: %s", e)
-                verbose_proxy_logger.debug(
-                    "Checking batch cost for LiteLLM Managed Files is an Enterprise Feature. Skipping..."
-                )
-
-        ### CHECK RESPONSES COST ###
-        if llm_router is not None and PROXY_BATCH_POLLING_ENABLED:
-            try:
-                from litellm_enterprise.proxy.common_utils.check_responses_cost import (
-                    CheckResponsesCost,
-                )
-
-                check_responses_cost_job: Final = CheckResponsesCost(
-                    proxy_logging_obj=proxy_logging_obj,
-                    prisma_client=prisma_client,
-                    llm_router=llm_router,
-                )
-                scheduler.add_job(
-                    check_responses_cost_job.check_responses_cost,
-                    "interval",
-                    seconds=proxy_batch_polling_interval + random.randint(0, 30),  # Add small random offset
-                    # REMOVED jitter parameter - major cause of memory leak
-                    id="check_responses_cost_job",
-                    replace_existing=True,
-                    misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
-                )
-                verbose_proxy_logger.info("Responses cost check job scheduled successfully")
-
-            except Exception as e:
-                verbose_proxy_logger.debug("Failed to setup responses cost checking: %s", e)
-                verbose_proxy_logger.debug(
-                    "Checking responses cost for LiteLLM Managed Files is an Enterprise Feature. Skipping..."
-                )
-
         # MEMORY LEAK FIX: Start scheduler with paused=False to avoid backlog processing
         # Do NOT reset job times to "now" as this can trigger the memory leak
         # The misfire_grace_time and coalesce settings will handle any missed runs properly
@@ -20241,7 +20104,7 @@ def _is_litellm_internal_callback(callback_name: str, callback: CustomLogger | C
 
     module_owner: Final = _callback_module_name(callback).partition(".")[0]
     is_registered_integration: Final = callback_name in CustomLoggerRegistry.CALLBACK_CLASS_STR_TO_CLASS_TYPE
-    return not is_registered_integration and module_owner in ("litellm", "litellm_enterprise")
+    return not is_registered_integration and module_owner == "litellm"
 
 
 def _is_instance_of_configured_callback(
@@ -21143,7 +21006,6 @@ app.include_router(user_agent_analytics_router)
 app.include_router(gateway_request_router)
 app.include_router(request_error_router)
 app.include_router(telemetry_router)
-app.include_router(enterprise_router)
 app.include_router(ui_discovery_endpoints_router)
 app.include_router(agent_skills_discovery_router)
 # Eager: /models/{name}:method overlaps with the OpenAI /models endpoint.

@@ -37,7 +37,7 @@ from litellm.llms.azure.passthrough.transformation import azure_router_model_in_
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
 from litellm.proxy.common_utils.http_parsing_utils import extract_nested_form_metadata
-from litellm.proxy.sso import missing_settings
+from litellm.proxy.sso import is_oidc_enabled, oidc_readiness_errors
 from litellm.router_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
@@ -1934,7 +1934,7 @@ def has_user_setup_sso() -> bool:
         or generic_client_id is not None
         or bool(saml_idp_metadata_url)
         or bool(saml_idp_metadata_xml)
-        or bool(os.getenv("OIDC_ISSUER"))
+        or is_oidc_enabled()
     )
 
 
@@ -1978,27 +1978,9 @@ def _is_saml_ready() -> bool:
 
 
 def is_sso_provider_fully_configured() -> bool:
-    """Whether ANY configured SSO provider has every companion setting it
-    needs to actually authenticate a user, not merely a client id.
-
-    A lone ``MICROSOFT_CLIENT_ID`` with no secret or tenant makes
-    ``has_user_setup_sso()`` return True while every real sign-in attempt
-    fails, so a gate that BLOCKS the password fallback (unlike the UI
-    discovery use of ``has_user_setup_sso()``, where a dead login button is
-    merely confusing) must check readiness here, or it can lock every admin
-    out with no way to sign in at all. Checks every provider independently
-    (mirroring ``/sso/readiness``'s per-provider requirements) rather than
-    stopping at the first one with a client id set, so a stray leftover
-    client id for an unused provider can never mask a different, fully
-    configured provider that would otherwise satisfy this gate.
-    """
-    return (
-        _is_google_ready()
-        or _is_microsoft_ready()
-        or _is_generic_oauth_ready()
-        or _is_saml_ready()
-        or not missing_settings()
-    )
+    if is_oidc_enabled():
+        return not oidc_readiness_errors()
+    return _is_google_ready() or _is_microsoft_ready() or _is_generic_oauth_ready() or _is_saml_ready()
 
 
 def get_customer_user_header_from_mapping(user_id_mapping) -> list | None:

@@ -199,16 +199,6 @@ from litellm.router_utils.fallback_event_handlers import (
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.services import ServiceTypes
 
-try:
-    from litellm_enterprise.proxy.auth.user_api_key_auth import (
-        enterprise_custom_auth as _enterprise_custom_auth,
-    )
-
-    enterprise_custom_auth: Callable | None = _enterprise_custom_auth
-except ImportError as e:
-    verbose_proxy_logger.debug("Error in enterprise custom auth: %s", e)
-    enterprise_custom_auth = None
-
 user_api_key_service_logger_obj: Final = ServiceLogging()  # used for tracking latency on OTEL
 
 
@@ -2420,7 +2410,6 @@ async def user_api_key_auth_builder(
         pass
     route: Final[str] = get_request_route(request=request)
     valid_token: UserAPIKeyAuth | None = None
-    custom_auth_api_key: bool = False
 
     try:
         custom_validated: Final[UserAPIKeyAuth | None]
@@ -2459,20 +2448,7 @@ async def user_api_key_auth_builder(
                 parent_otel_span = getattr(request.state, "parent_otel_span", None)
 
             ### USER-DEFINED AUTH FUNCTION ###
-            if enterprise_custom_auth is not None:
-                with tracer.trace("litellm.proxy.auth.enterprise_custom_auth"):
-                    response = await enterprise_custom_auth(
-                        request=request, api_key=api_key, user_custom_auth=user_custom_auth
-                    )
-                if response is not None and isinstance(response, UserAPIKeyAuth):
-                    custom_validated = UserAPIKeyAuth.model_validate(response)
-                elif response is not None and isinstance(response, str):
-                    api_key = response
-                    custom_auth_api_key = True
-                    custom_validated = None
-                else:
-                    custom_validated = None
-            elif user_custom_auth is not None:
+            if user_custom_auth is not None:
                 response = await user_custom_auth(request=request, api_key=api_key)
                 custom_validated = UserAPIKeyAuth.model_validate(response)
             else:
@@ -2796,18 +2772,17 @@ async def user_api_key_auth_builder(
 
         #### ELSE ####
         ## CHECK PASS-THROUGH ENDPOINTS ##
-        if not custom_auth_api_key:
-            with refusals_fail_authentication():
-                response = await check_api_key_for_custom_headers_or_pass_through_endpoints(
-                    request=request,
-                    route=route,
-                    pass_through_endpoints=pass_through_endpoints,
-                    api_key=api_key,
-                )
-            if isinstance(response, str):
-                api_key = response
-            elif isinstance(response, UserAPIKeyAuth):
-                return response
+        with refusals_fail_authentication():
+            response = await check_api_key_for_custom_headers_or_pass_through_endpoints(
+                request=request,
+                route=route,
+                pass_through_endpoints=pass_through_endpoints,
+                api_key=api_key,
+            )
+        if isinstance(response, str):
+            api_key = response
+        elif isinstance(response, UserAPIKeyAuth):
+            return response
         if master_key is None:
             if isinstance(api_key, str):
                 return UserAPIKeyAuth(

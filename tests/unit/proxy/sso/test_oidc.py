@@ -10,6 +10,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException, Request
 
+from litellm.constants import LITELLM_CLI_SESSION_TOKEN_PREFIX
+from litellm.proxy.sso import require_oidc_settings
 from litellm.proxy.sso.oidc import login, verified_claims
 
 ISSUER = "https://provider.test"
@@ -26,7 +28,7 @@ def request(query=None, cookie=None):
             "method": "GET",
             "scheme": "https",
             "server": ("proxy.test", 443),
-            "path": "/sso/callback" if query else "/sso/login",
+            "path": "/sso/callback" if query else "/sso/key/generate",
             "query_string": urlencode(query or {}).encode(),
             "headers": [(b"cookie", f"oidc_state={cookie}".encode())] if cookie else [],
         }
@@ -41,16 +43,18 @@ def provider(monkeypatch):
         "CLIENT_ID": CLIENT,
         "CLIENT_SECRET": secret,
         "REDIRECT_URI": CALLBACK,
+        "INITIAL_BUDGET": "0",
     }.items():
         monkeypatch.setenv(f"OIDC_{name}", value)
     flow = {}
 
     async def serve(transport, req):
         if req.url.path == "/.well-known/openid-configuration":
+            flow["discoveries"] = flow.get("discoveries", 0) + 1
             document = {
                 "issuer": flow.get("discovery_issuer", ISSUER),
                 "authorization_endpoint": ISSUER + "/authorize",
-                "token_endpoint": ISSUER + "/token",
+                "token_endpoint": flow.get("token_endpoint", ISSUER + "/token"),
                 "jwks_uri": ISSUER + "/keys",
                 "id_token_signing_alg_values_supported": ["RS256"],
             }
@@ -108,11 +112,13 @@ def _authorize(flow, params):
 
 
 async def _callback(code, state, cookie_value, **extra):
-    return await verified_claims(request(query={"code": code, "state": state, **extra}, cookie=cookie_value))
+    return await verified_claims(
+        request(query={"code": code, "state": state, **extra}, cookie=cookie_value), require_oidc_settings()
+    )
 
 
 async def test_login_callback_round_trip_returns_only_validated_id_token_claims(provider):
-    response = await login(request())
+    response = await login()
     assert response.status_code == 302
     params = _params(response)
     assert params["response_type"] == "code"
@@ -133,31 +139,32 @@ async def test_login_callback_round_trip_returns_only_validated_id_token_claims(
     state = _authorize(provider, params)
     code = secrets.token_urlsafe(16)
     provider["code"] = code
-    claims = await _callback(code, state, morsel.value)
+    claims = (await _callback(code, state, morsel.value)).claims
     assert claims["sub"] == "alice"
     assert claims["email"] == "alice@example.test"
     assert claims["iss"] == ISSUER
     assert claims["aud"] == CLIENT
     assert claims["nonce"] == params["nonce"]
+    assert provider["discoveries"] == 1
     assert "access_token" not in claims
     assert "token_type" not in claims
     assert provider["token_calls"] == 1
 
 
 async def test_callback_rejects_missing_or_tampered_state_before_token_exchange(provider):
-    response = await login(request())
+    response = await login()
     params = _params(response)
     state = _authorize(provider, params)
     morsel = _cookie(response)
     value = morsel.value
-    tampered = value[:-1] + ("A" if value[-1] != "A" else "B")
+    tampered = "x" + value
 
     with pytest.raises(HTTPException):
         await _callback("code", state, tampered)
     assert provider.get("token_calls", 0) == 0
 
     with pytest.raises(HTTPException):
-        await verified_claims(request(query={"code": "code", "state": state}))
+        await verified_claims(request(query={"code": "code", "state": state}), require_oidc_settings())
 
     with pytest.raises(HTTPException):
         await _callback("code", "different-state", value)
@@ -166,29 +173,29 @@ async def test_callback_rejects_missing_or_tampered_state_before_token_exchange(
 
 async def test_callback_rejects_provider_error_parameters(provider):
     with pytest.raises(HTTPException):
-        await verified_claims(request(query={"error": "access_denied", "state": "state"}))
+        await verified_claims(request(query={"error": "access_denied", "state": "state"}), require_oidc_settings())
 
 
 async def test_login_rejects_discovery_issuer_mismatch(provider):
     provider["discovery_issuer"] = "https://attacker.example"
     with pytest.raises(HTTPException):
-        await login(request())
+        await login()
 
 
 async def test_login_rejects_insecure_redirect_uri_configuration(provider, monkeypatch):
     monkeypatch.setenv("OIDC_REDIRECT_URI", "http://proxy.test/sso/callback")
     with pytest.raises(HTTPException):
-        await login(request())
+        await login()
 
 
 async def test_login_rejects_missing_configuration(provider, monkeypatch):
     monkeypatch.delenv("OIDC_CLIENT_SECRET")
     with pytest.raises(HTTPException):
-        await login(request())
+        await login()
 
 
 async def test_callback_rejects_id_token_with_wrong_nonce(provider):
-    response = await login(request())
+    response = await login()
     params = _params(response)
     provider["nonce"] = "different-nonce"
     provider["challenge"] = params["code_challenge"]
@@ -201,7 +208,7 @@ async def test_callback_rejects_id_token_with_wrong_nonce(provider):
 
 
 async def test_callback_rejects_id_token_signed_by_untrusted_key(provider):
-    response = await login(request())
+    response = await login()
     params = _params(response)
     state = _authorize(provider, params)
     provider["key"] = OTHER_KEY
@@ -211,3 +218,80 @@ async def test_callback_rejects_id_token_signed_by_untrusted_key(provider):
     with pytest.raises(HTTPException):
         await _callback(code, state, _cookie(response).value)
     assert provider["token_calls"] == 1
+
+
+async def test_discovery_recovers_on_the_next_login(provider):
+    provider["token_endpoint"] = "http://provider.test/token"
+    with pytest.raises(HTTPException) as error:
+        await login()
+    assert error.value.status_code == 502
+    del provider["token_endpoint"]
+    assert (await login()).status_code == 302
+    assert provider["discoveries"] == 2
+
+
+async def test_cli_login_uses_signed_oidc_flow_with_legacy_provider_configured(
+    provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from tests.unit.proxy.auth._user_table import UserTable, prisma_over
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "unused")
+    monkeypatch.setenv("DISABLE_ADMIN_UI", "true")
+    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "")
+    monkeypatch.delenv("OIDC_DEFAULT_TEAM_ID", raising=False)
+    monkeypatch.setattr(proxy_server, "master_key", secrets.token_urlsafe())
+    monkeypatch.setattr(proxy_server, "cli_sso_session_cache", DualCache())
+    table = UserTable()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(table))
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=proxy_server.app), base_url="https://proxy.test"
+    ) as client:
+        start = (await client.post("/sso/cli/start")).json()
+        login_id = start["login_id"]
+        redirect = await client.get("/sso/key/generate", params={"source": "litellm-cli", "key": login_id})
+        assert redirect.status_code == 302
+        state = _authorize(provider, _params(redirect))
+        provider["code"] = secrets.token_urlsafe()
+        rejected = await client.get(
+            "/sso/callback", params={"code": "invalid", "state": f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:{login_id}"}
+        )
+        assert rejected.status_code == 400
+        assert not table.rows
+        response = await client.get("/sso/callback", params={"code": provider["code"], "state": state})
+    assert response.status_code == 200
+    assert f"/sso/cli/complete/{login_id}" in response.text
+    assert len(table.rows) == 1
+    assert "token" not in response.cookies
+
+
+@pytest.mark.parametrize("budget", [None, "-1", "nan", "inf", "bad"])
+async def test_oidc_readiness_requires_a_new_user_budget(provider, monkeypatch: pytest.MonkeyPatch, budget: str | None):
+    from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+    from litellm.proxy.management_endpoints.ui_sso import sso_readiness
+
+    if budget is None:
+        monkeypatch.delenv("OIDC_INITIAL_BUDGET")
+    else:
+        monkeypatch.setenv("OIDC_INITIAL_BUDGET", budget)
+    assert not is_sso_provider_fully_configured()
+    with pytest.raises(HTTPException) as error:
+        await sso_readiness()
+    assert error.value.status_code == 503
+    assert "OIDC_INITIAL_BUDGET" in error.value.detail["invalid_settings"]
+
+
+async def test_invalid_oidc_configuration_keeps_password_fallback_available(provider, monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+    from litellm.proxy.management_endpoints.ui_sso import sso_readiness
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "unused")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "unused")
+    assert is_sso_provider_fully_configured()
+    monkeypatch.setenv("OIDC_REDIRECT_URI", "http://proxy.test/sso/callback")
+    assert not is_sso_provider_fully_configured()
+    with pytest.raises(HTTPException) as error:
+        await sso_readiness()
+    assert error.value.status_code == 503
+    assert "OIDC_REDIRECT_URI" in error.value.detail["invalid_settings"]

@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: {{ .Release.Name | quote }}
 spec:
-  replicas: 1
+  replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name | quote }}
@@ -34,15 +34,19 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ required "existingSecret must name an existing Secret" .Values.existingSecret | quote }}
-          {{- if .Values.caSecret }}
           env:
+            - name: LITELLM_REQUIRE_OIDC
+              value: "true"
+          {{- if .Values.caSecret }}
             - name: SSL_CERT_FILE
               value: /etc/litellm/ca/ca.crt
           {{- end }}
           ports:
             - containerPort: 4000
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /health/readiness
+              scheme: {{ if .Values.tlsSecret }}HTTPS{{ else }}HTTP{{ end }}
               port: 4000
           volumeMounts:
             - name: config

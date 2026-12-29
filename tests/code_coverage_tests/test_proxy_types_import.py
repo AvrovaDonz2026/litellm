@@ -3,16 +3,13 @@ import sys
 from pathlib import Path
 from typing import Final
 
-import pytest
-
-
 _REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 
 
 def _run_import_check(
-    block_enterprise: bool, repo_root: Path
+    repo_root: Path
 ) -> subprocess.CompletedProcess[str]:
-    program: Final = f"""
+    program: Final = """
 import importlib.abc
 import pathlib
 import sys
@@ -22,8 +19,6 @@ repo_root = sys.argv[1]
 
 class ImportTracer(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path, target=None):
-        if {block_enterprise!r} and name.startswith("litellm_enterprise"):
-            raise ImportError("blocked litellm_enterprise imports")
         if name == "litellm.proxy._types":
             repository_frames = [
                 frame for frame in traceback.extract_stack()
@@ -32,7 +27,7 @@ class ImportTracer(importlib.abc.MetaPathFinder):
             print(
                 "FIRST _types importer chain:",
                 " | ".join(
-                    f"{{frame.filename}}:{{frame.lineno}}"
+                    f"{frame.filename}:{frame.lineno}"
                     for frame in repository_frames[-8:]
                 ),
             )
@@ -41,7 +36,7 @@ class ImportTracer(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, ImportTracer())
 import litellm
 if not pathlib.Path(litellm.__file__).resolve().is_relative_to(pathlib.Path(repo_root)):
-    raise SystemExit(f"imported litellm from {{litellm.__file__}}, expected under {{repo_root}}")
+    raise SystemExit(f"imported litellm from {litellm.__file__}, expected under {repo_root}")
 print("litellm.__file__:", litellm.__file__)
 print("_types loaded:", "litellm.proxy._types" in sys.modules)
     """
@@ -82,9 +77,8 @@ print("UserAPIKeyAuth identity: True")
     )
 
 
-@pytest.mark.parametrize("block_enterprise", (False, True))
-def test_import_litellm_does_not_load_proxy_types(block_enterprise: bool) -> None:
-    result: Final = _run_import_check(block_enterprise, _REPO_ROOT)
+def test_import_litellm_does_not_load_proxy_types() -> None:
+    result: Final = _run_import_check(_REPO_ROOT)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "_types loaded: False" in result.stdout, result.stdout + result.stderr
 
@@ -99,8 +93,7 @@ def test_proxy_types_attribute_access_still_works() -> None:
 
 def main(repo_root: Path = _REPO_ROOT) -> None:
     results: Final = (
-        ("enterprise blocked: False", _run_import_check(False, repo_root), "_types loaded: False"),
-        ("enterprise blocked: True", _run_import_check(True, repo_root), "_types loaded: False"),
+        ("SDK import", _run_import_check(repo_root), "_types loaded: False"),
         (
             "proxy._types attribute access",
             _run_proxy_types_attribute_access(repo_root),

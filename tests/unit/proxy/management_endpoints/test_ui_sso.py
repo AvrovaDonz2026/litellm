@@ -1552,7 +1552,6 @@ def _empty_identity_redirect_patches(
         ("litellm.proxy.utils.get_prisma_client_or_throw", MagicMock(return_value=MagicMock())),
         ("litellm.proxy.proxy_server.master_key", "sk-master"),
         ("litellm.proxy.proxy_server.general_settings", {}),
-        ("litellm.proxy.proxy_server.premium_user", False),
         ("litellm.proxy.proxy_server.user_custom_sso", custom_sso),
         ("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
         ("litellm.proxy.proxy_server.redis_usage_cache", None),
@@ -2978,27 +2977,36 @@ async def test_oidc_callback_issues_dashboard_cookie_only_for_verified_domain(
 
     for name in ("ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "DEFAULT_TEAM_ID", "INITIAL_BUDGET"):
         monkeypatch.setenv(f"OIDC_{name}", "1")
-    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "example.org")
+    monkeypatch.setenv("OIDC_ISSUER", "https://issuer.example")
+    monkeypatch.setenv("OIDC_REDIRECT_URI", "https://proxy.test/sso/callback")
+    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "corp.io, Example.ORG ")
     monkeypatch.setenv("OIDC_ADMIN_GROUP", "owners")
     monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(proxy_server, "general_settings", {"ui_access_mode": "admin_only"})
     table: Final = UserTable()
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(table))
     claims: Final = {"iss": "https://issuer.example", "sub": "alice", "email": "a@example.org", "groups": ["owners"]}
-    monkeypatch.setattr(oidc, "verified_claims", AsyncMock(side_effect=[claims, {**claims, "email_verified": True}]))
+    verified: Final = {**claims, "email_verified": True}
+    monkeypatch.setattr(oidc, "verified_claims", AsyncMock(side_effect=[oidc.VerifiedLogin(data) for data in (claims, {**verified, "groups": []}, verified)]))
     monkeypatch.setattr("litellm.proxy.management_endpoints.team_endpoints.team_member_add", AsyncMock())
     monkeypatch.setattr("litellm.proxy.common_utils.auth_cache_invalidation_pubsub.evict_and_broadcast", AsyncMock())
-    monkeypatch.setattr(
-        proxy_server, "generate_key_helper_fn", AsyncMock(return_value={"user_id": "alice", "token": "ui"})
-    )
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    generate_key: Final = AsyncMock(return_value={"token": "ui"})
+    monkeypatch.setattr(proxy_server, "generate_key_helper_fn", generate_key)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=proxy_server.app), base_url="https://proxy.test"
+        transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://internal"
     ) as client:
         rejected: Final = await client.get("/sso/callback")
         assert rejected.status_code == 401
         assert not table.rows
+        denied: Final = await client.get("/sso/callback")
+        assert denied.status_code == 403
+        generate_key.assert_not_awaited()
+        monkeypatch.delenv("OIDC_INITIAL_BUDGET")
         response: Final = await client.get("/sso/callback")
     assert response.status_code == 303
+    assert response.headers["location"].startswith("https://proxy.test/ui/")
+    assert next(cookie for cookie in response.cookies.jar if cookie.name == "token").secure
     session: Final = jwt.decode(response.cookies["token"], MASTER_KEY, algorithms=["HS256"])
     assert session["user_role"] == "proxy_admin"
     assert session["user_email"] == "a@example.org"
@@ -3303,14 +3311,9 @@ class TestCLIKeyRegenerationFlow:
         async def drive(enabled: bool):
             with (
                 patch.dict(os.environ, env_without_sso_providers, clear=True),
-                patch("litellm.proxy.proxy_server.premium_user", True),
                 patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
                 patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
                 patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache),
-                patch(
-                    "litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler",
-                    None,
-                ),
                 patch(
                     "litellm.proxy.proxy_server.general_settings",
                     {"allow_cli_sso_verification_uri_complete": enabled},
@@ -8703,10 +8706,8 @@ async def _render_legacy_login_page(env_overrides, general_settings):
         patch.dict(os.environ, {}, clear=False),
         patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
         patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-        patch("litellm.proxy.proxy_server.premium_user", False),
         patch("litellm.proxy.proxy_server.general_settings", general_settings),
         patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
-        patch("litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler", None),
     ):
         # No SSO provider configured, so /sso/key/generate renders the legacy
         # username/password form rather than redirecting to an IdP.
@@ -8793,64 +8794,6 @@ async def test_saml_callback_blocked_when_admin_ui_disabled():
 
     assert response.status_code == 200
     assert "Admin UI is Disabled" in response.body.decode()
-
-
-@pytest.mark.asyncio
-async def test_saml_callback_enforces_free_sso_user_limit_after_validation():
-    """An IdP-initiated assertion must not bypass the >5 free-SSO-user Enterprise gate
-    that /sso/key/generate enforces; the ACS re-checks it after validating the assertion,
-    so the entitlement DB query never runs on unvalidated input."""
-    from litellm.proxy._types import ProxyException
-    from litellm.proxy.management_endpoints.types import CustomOpenID
-    from litellm.proxy.management_endpoints.ui_sso import saml_callback
-
-    call_order: list[str] = []
-
-    async def _fake_handle_acs(**kwargs):
-        call_order.append("validate")
-        return (
-            CustomOpenID(
-                id="dana@litellm.ai",
-                email="dana@litellm.ai",
-                first_name=None,
-                last_name=None,
-                display_name="dana",
-                picture=None,
-                provider="saml",
-                team_ids=[],
-                user_role=None,
-            ),
-            None,
-        )
-
-    async def _fake_count_billable_users():
-        call_order.append("count")
-        return 6
-
-    async def _stream():
-        yield b"SAMLResponse=signed-response"
-
-    request_double = SimpleNamespace(cookies={}, headers={}, stream=_stream)
-
-    with (
-        patch.dict(os.environ, {"DISABLE_ADMIN_UI": "false"}),
-        patch("litellm.proxy.proxy_server.premium_user", False),
-        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-        patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
-        patch(
-            "litellm.proxy.management_endpoints.sso.saml_sso.SAMLAuthHandler.handle_acs",
-            new=_fake_handle_acs,
-        ),
-        patch(
-            "litellm.repositories.user_repository.UserRepository.count_billable_users",
-            new=AsyncMock(side_effect=_fake_count_billable_users),
-        ),
-    ):
-        with pytest.raises(ProxyException) as exc:
-            await saml_callback(request_double)
-
-    assert str(exc.value.code) == "403"
-    assert call_order == ["validate", "count"]
 
 
 @pytest.mark.asyncio
@@ -9294,7 +9237,6 @@ async def test_redirect_from_openid_persists_assertion_under_canonical_user_id()
         patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.general_settings", {}),
-        patch("litellm.proxy.proxy_server.premium_user", False),
         patch("litellm.proxy.proxy_server.user_custom_sso", None),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
         patch("litellm.proxy.proxy_server.redis_usage_cache", None),
@@ -9363,7 +9305,6 @@ async def test_redirect_from_openid_persists_the_login_exchanged_assertion():
         patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.general_settings", {}),
-        patch("litellm.proxy.proxy_server.premium_user", False),
         patch("litellm.proxy.proxy_server.user_custom_sso", None),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
         patch("litellm.proxy.proxy_server.redis_usage_cache", None),
@@ -9755,7 +9696,6 @@ async def test_browser_funnel_reports_an_uncaptured_assertion(monkeypatch, caplo
         ),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),  # test-quality-ok: endpoint reads proxy globals
         patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: endpoint reads proxy globals
-        patch("litellm.proxy.proxy_server.premium_user", False),  # test-quality-ok: endpoint reads proxy globals
         patch("litellm.proxy.proxy_server.user_custom_sso", None),  # test-quality-ok: endpoint reads proxy globals
         patch(
             "litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()
@@ -10454,13 +10394,11 @@ async def _sso_key_generate_on_ui_disabled_node(*, source, key, google_sso_confi
 
     with (
         patch.dict(os.environ, env, clear=True),
-        patch("litellm.proxy.proxy_server.premium_user", True),
         patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
         patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
         patch("litellm.proxy.proxy_server.general_settings", {}),
         patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
         patch("litellm.proxy.proxy_server.cli_sso_session_cache", cli_cache),
-        patch("litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler", None),
         patch("litellm.proxy.management_endpoints.ui_sso.show_missing_vars_in_env", return_value=None),
         patch(
             _SSO_HTTP_CLIENT_FACTORY,

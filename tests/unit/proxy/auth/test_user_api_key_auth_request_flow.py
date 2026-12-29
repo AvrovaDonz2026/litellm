@@ -731,132 +731,6 @@ async def test_user_custom_auth_runs_post_custom_auth_checks_when_opt_in():
         litellm.enable_post_custom_auth_checks = original_flag
 
 
-@pytest.mark.asyncio
-async def test_enterprise_custom_auth_skips_post_custom_auth_checks_by_default():
-    """
-    Mirror of test_user_custom_auth_skips_post_custom_auth_checks_by_default for the
-    enterprise_custom_auth branch. Greptile explicitly asked for both branches to
-    be covered in PR #24589 and the fix touches both return paths.
-    """
-    from fastapi import Request
-    from starlette.datastructures import URL
-
-    import litellm
-    import litellm.proxy.proxy_server as _proxy_server_mod
-    from litellm.proxy._types import LitellmUserRoles
-    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
-
-    trusted_token = UserAPIKeyAuth(
-        api_key="sk-enterprise-custom-auth-trusted",
-        user_id="enterprise-user-456",
-        user_role=LitellmUserRoles.PROXY_ADMIN,
-    )
-    mock_enterprise_custom_auth = AsyncMock(return_value=trusted_token)
-
-    attrs = _proxy_server_attrs_for_custom_auth(user_custom_auth=None)
-    originals = {attr: getattr(_proxy_server_mod, attr, None) for attr in attrs}
-    original_flag = getattr(litellm, "enable_post_custom_auth_checks", False)
-
-    try:
-        for attr, val in attrs.items():
-            setattr(_proxy_server_mod, attr, val)
-        litellm.enable_post_custom_auth_checks = False
-
-        with (
-            patch(
-                "litellm.proxy.auth.user_api_key_auth.enterprise_custom_auth",
-                new=mock_enterprise_custom_auth,
-            ),
-            patch(
-                "litellm.proxy.auth.user_api_key_auth._run_post_custom_auth_checks",
-                new_callable=AsyncMock,
-            ) as mock_post_checks,
-        ):
-            request = Request(scope={"type": "http"})
-            request._url = URL(url="/chat/completions")
-
-            result = await user_api_key_auth_builder(
-                request=request,
-                api_key="Bearer sk-enterprise-custom-auth-trusted",
-                azure_api_key_header="",
-                anthropic_api_key_header=None,
-                google_ai_studio_api_key_header=None,
-                azure_apim_header=None,
-                request_data={},
-            )
-
-            mock_enterprise_custom_auth.assert_awaited_once()
-            mock_post_checks.assert_not_awaited()
-            assert result.user_id == "enterprise-user-456"
-    finally:
-        for attr, val in originals.items():
-            setattr(_proxy_server_mod, attr, val)
-        litellm.enable_post_custom_auth_checks = original_flag
-
-
-@pytest.mark.asyncio
-async def test_enterprise_custom_auth_runs_post_custom_auth_checks_when_opt_in():
-    """
-    Opt-in mirror for the enterprise_custom_auth branch: when the outer flag is
-    set, _run_post_custom_auth_checks must still fire so users who depend on the
-    v1.82.6 behavior have a working migration path.
-    """
-    from fastapi import Request
-    from starlette.datastructures import URL
-
-    import litellm
-    import litellm.proxy.proxy_server as _proxy_server_mod
-    from litellm.proxy._types import LitellmUserRoles
-    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
-
-    trusted_token = UserAPIKeyAuth(
-        api_key="sk-enterprise-custom-auth-trusted",
-        user_id="enterprise-user-456",
-        user_role=LitellmUserRoles.PROXY_ADMIN,
-    )
-    mock_enterprise_custom_auth = AsyncMock(return_value=trusted_token)
-
-    attrs = _proxy_server_attrs_for_custom_auth(user_custom_auth=None)
-    originals = {attr: getattr(_proxy_server_mod, attr, None) for attr in attrs}
-    original_flag = getattr(litellm, "enable_post_custom_auth_checks", False)
-
-    try:
-        for attr, val in attrs.items():
-            setattr(_proxy_server_mod, attr, val)
-        litellm.enable_post_custom_auth_checks = True
-
-        with (
-            patch(
-                "litellm.proxy.auth.user_api_key_auth.enterprise_custom_auth",
-                new=mock_enterprise_custom_auth,
-            ),
-            patch(
-                "litellm.proxy.auth.user_api_key_auth._run_post_custom_auth_checks",
-                new_callable=AsyncMock,
-                return_value=trusted_token,
-            ) as mock_post_checks,
-        ):
-            request = Request(scope={"type": "http"})
-            request._url = URL(url="/chat/completions")
-
-            await user_api_key_auth_builder(
-                request=request,
-                api_key="Bearer sk-enterprise-custom-auth-trusted",
-                azure_api_key_header="",
-                anthropic_api_key_header=None,
-                google_ai_studio_api_key_header=None,
-                azure_apim_header=None,
-                request_data={},
-            )
-
-            mock_enterprise_custom_auth.assert_awaited_once()
-            mock_post_checks.assert_awaited_once()
-    finally:
-        for attr, val in originals.items():
-            setattr(_proxy_server_mod, attr, val)
-        litellm.enable_post_custom_auth_checks = original_flag
-
-
 def _assert_get_api_key_with_custom_litellm_key_header(custom_litellm_key_header, api_key, passed_in_key):
     assert get_api_key(
         custom_litellm_key_header=custom_litellm_key_header,
@@ -12426,13 +12300,11 @@ async def test_virtual_key_cannot_enter_checks_as_an_identity_managed_actor(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enterprise", [False, True])
 @pytest.mark.parametrize("credential", ["custom-credential", "sk-custom-credential"])
 @pytest.mark.parametrize("granted", [False, True])
 async def test_custom_auth_grants_reach_managed_targets_without_a_virtual_key_row(
-    monkeypatch: pytest.MonkeyPatch, enterprise: bool, credential: str, granted: bool
+    monkeypatch: pytest.MonkeyPatch, credential: str, granted: bool
 ) -> None:
-    import importlib
     from typing import Final
 
     from litellm.proxy import proxy_server
@@ -12467,12 +12339,10 @@ async def test_custom_auth_grants_reach_managed_targets_without_a_virtual_key_ro
     database.get_data = AsyncMock(return_value=None)
     database.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=target)
     for name, value in {
-        **_proxy_server_attrs_for_custom_auth(user_custom_auth=None if enterprise else custom),
+        **_proxy_server_attrs_for_custom_auth(user_custom_auth=custom),
         "prisma_client": database,
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
-    module: Final = importlib.import_module("litellm.proxy.auth.user_api_key_auth")
-    monkeypatch.setattr(module, "enterprise_custom_auth", custom if enterprise else None)
     monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
     monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", False, raising=False)
     admitted: Final = await user_api_key_auth_builder(
@@ -12487,31 +12357,6 @@ async def test_custom_auth_grants_reach_managed_targets_without_a_virtual_key_ro
     assert await AgentRequestHandler.is_agent_allowed("target", admitted) is granted
     custom.assert_awaited_once()
     database.get_data.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_enterprise_custom_auth_key_return_stays_a_proxy_validated_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    import importlib
-    from typing import Final
-
-    from litellm.proxy import proxy_server
-
-    custom: Final = AsyncMock(return_value="sk-master-key")
-    for name, value in _proxy_server_attrs_for_custom_auth(user_custom_auth=custom).items():
-        monkeypatch.setattr(proxy_server, name, value)
-    module: Final = importlib.import_module("litellm.proxy.auth.user_api_key_auth")
-    monkeypatch.setattr(module, "enterprise_custom_auth", custom)
-    admitted: Final = await user_api_key_auth_builder(
-        request=_alias_request("/v1/chat/completions", {}),
-        api_key="Bearer external-credential",
-        azure_api_key_header="",
-        anthropic_api_key_header=None,
-        google_ai_studio_api_key_header=None,
-        azure_apim_header=None,
-        request_data={},
-    )
-    assert admitted.authenticated_by_custom_auth is False
-    assert admitted.via_virtual_key is True
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,6 @@ lint.external = [
 ]
 line-length = 120
 
-format.exclude = ["**/enterprise/**"]
 
 # Was the top-level `exclude`. Scoped to lint so `ruff format` still formats these paths
 # (Black did) while `ruff check` keeps skipping them.

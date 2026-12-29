@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 from openai.types.batch_request_counts import BatchRequestCounts
 
 import litellm
@@ -186,12 +185,12 @@ class FakeManagedBatchStore:
         return self.objects[unified_batch_id].batch()
 
 
-REAL_HOOK: Final = PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=MagicMock())
-
-
-class RealIdManagedBatchStore(FakeManagedBatchStore):
+class EncodedIdManagedBatchStore(FakeManagedBatchStore):
     def get_unified_batch_id(self, batch_id: str, model_id: str) -> str:
-        return REAL_HOOK.get_unified_batch_id(batch_id=batch_id, model_id=model_id)
+        import base64
+
+        raw: Final = super().get_unified_batch_id(batch_id, model_id)
+        return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
 def row_matches(row: StoredObject, where: Mapping[str, object]) -> bool:
@@ -1155,8 +1154,8 @@ async def test_only_the_create_write_carries_attribution_and_billing_flags() -> 
     assert [write.columns for write in harness.table.writes] == [STATUS_WRITE_COLUMNS] * 3
 
 
-async def test_run_completes_under_the_real_hooks_base64_batch_id() -> None:
-    harness = make_runner(store_factory=RealIdManagedBatchStore)
+async def test_run_completes_under_a_base64_batch_id() -> None:
+    harness = make_runner(store_factory=EncodedIdManagedBatchStore)
     created, finished = await harness.create_and_finish()
 
     assert is_base64_encoded_unified_file_id(created.id)
@@ -1165,8 +1164,8 @@ async def test_run_completes_under_the_real_hooks_base64_batch_id() -> None:
     assert [write.unified_object_id for write in harness.table.writes] == [created.id] * 3
 
 
-async def test_cancel_works_under_the_real_hooks_base64_batch_id() -> None:
-    harness = make_runner(store_factory=RealIdManagedBatchStore)
+async def test_cancel_works_under_a_base64_batch_id() -> None:
+    harness = make_runner(store_factory=EncodedIdManagedBatchStore)
     batch = seeded_batch(harness.store, "in_progress")
     cancelled = await harness.runner.cancel(batch.id, harness.user)
 

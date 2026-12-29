@@ -79,6 +79,22 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
             }
         )
 
+    async def create_sso_user_if_absent(
+        self, user_id: str, email: str | None, role: str, max_budget: float
+    ) -> LiteLLM_UserTable | None:
+        create: Final = {
+            "user_id": user_id,
+            "sso_user_id": user_id,
+            "user_role": role,
+            "max_budget": max_budget,
+            **({"user_email": email} if email else {}),
+        }
+        record: Final = await self.table.upsert(
+            where={"user_id": user_id},
+            data={"create": create, "update": {"user_id": user_id}},
+        )
+        return self._to_model(record)
+
     async def find_by_id(self, id_value: str, id_field: str = "user_id") -> LiteLLM_UserTable | None:
         return await super().find_by_id(id_value, id_field)
 

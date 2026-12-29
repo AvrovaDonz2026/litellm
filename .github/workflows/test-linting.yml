@@ -118,12 +118,12 @@ jobs:
       - name: Check ruff format
         if: steps.changes.outputs.decision != 'skip'
         run: |
-          git diff --name-only --diff-filter=ACMR "$GATE_BASE_SHA" HEAD -- ':(glob)litellm/**/*.py' | grep -v '^litellm/enterprise/' > "$RUNNER_TEMP/ruff_format_files.txt" || true
+          git diff --name-only --diff-filter=ACMR "$GATE_BASE_SHA" HEAD -- ':(glob)litellm/**/*.py' > "$RUNNER_TEMP/ruff_format_files.txt" || true
           if [ ! -s "$RUNNER_TEMP/ruff_format_files.txt" ]; then
             echo "No changed litellm Python files to check with ruff format."
             exit 0
           fi
-          xargs uv run --no-sync ruff format --check --exclude '/enterprise/' < "$RUNNER_TEMP/ruff_format_files.txt"
+          xargs uv run --no-sync ruff format --check < "$RUNNER_TEMP/ruff_format_files.txt"
 
       - name: Debug - Check file state
         if: steps.changes.outputs.decision != 'skip'
@@ -382,10 +382,10 @@ jobs:
             exit 0
           fi
           files="$(git diff --name-only "$base" HEAD)"
-          if grep -Eq '^(litellm/|enterprise/|(pyproject\.toml|uv\.lock)$|ui/litellm-dashboard/(src/lib/http/schema\.d\.ts|scripts/gen-api-types\.mjs|package(-lock)?\.json)$|\.github/workflows/test-linting\.yml$)' <<< "$files"; then
+          if grep -Eq '^(litellm/|(pyproject\.toml|uv\.lock)$|ui/litellm-dashboard/(src/lib/http/schema\.d\.ts|scripts/gen-api-types\.mjs|package(-lock)?\.json)$|\.github/workflows/test-linting\.yml$)' <<< "$files"; then
             echo "relevant=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No litellm, enterprise, dependency or generator changes in this pull request, nothing to verify."
+            echo "No litellm, dependency or generator changes in this pull request, nothing to verify."
             echo "relevant=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -603,8 +603,13 @@ jobs:
       - name: prevent_key_leaks_in_exceptions
         run: uv run --no-sync python ./tests/code_coverage_tests/prevent_key_leaks_in_exceptions.py
 
-      - name: check_unsafe_enterprise_import
-        run: uv run --no-sync python ./tests/code_coverage_tests/check_unsafe_enterprise_import.py
+      - name: Reject dependencies on removed packages
+        run: |
+          if git grep -nE 'litellm[_-]enterprise|^(\s*)(from|import) (litellm\.)?enterprise(\.|[[:space:]]|$)' -- 'litellm/*.py' pyproject.toml; then
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
 
       - name: check_telemetry_imports
         run: uv run --no-sync python ./tests/code_coverage_tests/check_telemetry_imports.py

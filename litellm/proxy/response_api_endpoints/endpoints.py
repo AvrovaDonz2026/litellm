@@ -1,8 +1,7 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Mapping, Sequence
 from enum import Enum
 from functools import partial
 from types import MappingProxyType
@@ -30,10 +29,10 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
-from litellm.constants import EMPTY_MAPPING, MANAGED_BACKGROUND_RESPONSE_METADATA_KEY, TERMINAL_RESPONSE_STATUSES
+from litellm.constants import EMPTY_MAPPING, MANAGED_BACKGROUND_RESPONSE_METADATA_KEY
 from litellm.integrations.custom_guardrail import ModifyResponseException
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
+from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.tool_fields import first_validation_error
 from litellm.llms.openai.responses.guardrail_translation.handler import (
@@ -41,7 +40,6 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
     build_blocked_response,
 )
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_utils import carries_client_side_overrides
 from litellm.proxy.auth.user_api_key_auth import (
     UserAPIKeyAuth,
     user_api_key_auth,
@@ -49,7 +47,6 @@ from litellm.proxy.auth.user_api_key_auth import (
 )
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
-    cost_headers,
     create_response,
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
@@ -67,7 +64,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type_for_status,
 )
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
-from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity, decrypted_response_id
+from litellm.proxy.hooks.responses_id_security import decrypted_response_id
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_request_data,
 )
@@ -85,7 +82,6 @@ from litellm.types.token_count import TokenCountSourceFields
 from litellm.types.utils import TokenCountResponse
 
 if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.proxy.utils import ProxyLogging
 
 router: Final = APIRouter()
@@ -420,11 +416,7 @@ async def responses_api(
             llm_router=llm_router,
             general_settings=general_settings,
             proxy_config=proxy_config,
-            select_data_generator=(
-                partial(_streamed_background_data_generator, native_data_generator, proxy_logging_obj)
-                if requests_background(_PROXY_SERVER_REQUEST_ADAPTER.validate_python(data))
-                else native_data_generator
-            ),
+            select_data_generator=native_data_generator,
             model=None,
             user_model=user_model,
             user_temperature=user_temperature,
@@ -798,7 +790,6 @@ async def get_response(
 
     # Normal provider response flow
     data: Final = await read_request_body(request=request)
-    read_settles_billing: Final = not carries_client_side_overrides(data)
     data["response_id"] = response_id
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
@@ -827,13 +818,6 @@ async def get_response(
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
-    await _bill_finished_background_response(
-        response=response,
-        response_id=response_id,
-        user_api_key_dict=user_api_key_dict,
-        fastapi_response=fastapi_response,
-        read_settles_billing=read_settles_billing,
-    )
     return response
 
 
@@ -878,151 +862,6 @@ def _managed_files_hook(proxy_logging_obj: "ProxyLogging") -> _BackgroundRespons
     return hook if isinstance(hook, _BackgroundResponseStore) else None
 
 
-async def _bill_finished_background_response(
-    response: object,
-    response_id: str,
-    user_api_key_dict: UserAPIKeyAuth,
-    fastapi_response: Response,
-    read_settles_billing: bool,
-) -> None:
-    from litellm.proxy.proxy_server import proxy_logging_obj
-
-    if not isinstance(response, ResponsesAPIResponse) or not is_background_response(response):
-        return
-    if response.status not in TERMINAL_RESPONSE_STATUSES:
-        return
-    managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
-    track_untracked: Final = (
-        partial(
-            managed_files_hook.track_untracked_background_response,
-            response_id,
-            user_api_key_dict=user_api_key_dict,
-        )
-        if managed_files_hook is not None
-        else None
-    )
-    charge: Final = await _settle_background_billing(
-        (lambda cost_check: cost_check.bill_if_finished(response_id, response, track_untracked))
-        if read_settles_billing
-        else (lambda cost_check: cost_check.bill_from_deployment(response_id, track_untracked))
-    )
-    _report_charge(charge, fastapi_response)
-
-
-class _BilledCharge(Protocol):
-    @property
-    def cost(self) -> float | None: ...
-
-    @property
-    def logging_obj(self) -> "LiteLLMLoggingObj": ...
-
-
-_UntrackedResponseTracker: TypeAlias = Callable[[ResponsesAPIResponse], Awaitable[bool]]
-
-
-class _BackgroundCostCheck(Protocol):
-    async def bill_from_deployment(
-        self, response_id: str, track_untracked: _UntrackedResponseTracker | None = None
-    ) -> _BilledCharge | None: ...
-
-    async def bill_if_finished(
-        self,
-        response_id: str,
-        response: ResponsesAPIResponse,
-        track_untracked: _UntrackedResponseTracker | None = None,
-    ) -> _BilledCharge | None: ...
-
-
-def _background_cost_check() -> _BackgroundCostCheck | None:
-    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_logging_obj
-
-    if prisma_client is None or llm_router is None:
-        return None
-    try:
-        from litellm_enterprise.proxy.common_utils.check_responses_cost import CheckResponsesCost
-    except ImportError:
-        return None
-
-    return CheckResponsesCost(  # pyright: ignore[reportUnknownVariableType]  # litellm_enterprise is absent from the type-check venv
-        proxy_logging_obj=proxy_logging_obj, prisma_client=prisma_client, llm_router=llm_router
-    )
-
-
-_BillingSettlement: TypeAlias = Callable[[_BackgroundCostCheck], Awaitable[_BilledCharge | None]]
-_BILLING_RETRY_DELAYS_SECONDS: Final = (5.0, 30.0, 120.0)
-_billing_retries: Final[set["asyncio.Task[None]"]] = set()  # mutable-ok: the event loop keeps only weak task refs
-
-
-@dataclass(frozen=True, slots=True)
-class _BillingFailed:
-    error: Exception
-
-
-async def _attempt_billing(
-    settle: _BillingSettlement, cost_check: _BackgroundCostCheck
-) -> _BilledCharge | None | _BillingFailed:
-    try:
-        return await settle(cost_check)
-    except Exception as e:
-        return _BillingFailed(e)
-
-
-async def _retry_background_billing(
-    settle: _BillingSettlement, cost_check: _BackgroundCostCheck, retry_delays: Sequence[float]
-) -> None:
-    for delay in retry_delays:
-        await asyncio.sleep(delay)
-        outcome = await _attempt_billing(settle, cost_check)
-        if not isinstance(outcome, _BillingFailed):
-            return
-        verbose_proxy_logger.warning("Retrying the bill for a finished background response failed: %s", outcome.error)
-    verbose_proxy_logger.error("Gave up billing a finished background response; the cost poll bills it when enabled")
-
-
-def _schedule_billing_retry(
-    settle: _BillingSettlement, cost_check: _BackgroundCostCheck, retry_delays: Sequence[float]
-) -> None:
-    retry: Final = asyncio.create_task(_retry_background_billing(settle, cost_check, retry_delays))
-    _billing_retries.add(retry)
-    retry.add_done_callback(_billing_retries.discard)
-
-
-async def _settle_background_billing(
-    settle: _BillingSettlement, retry_delays: Sequence[float] = _BILLING_RETRY_DELAYS_SECONDS
-) -> _BilledCharge | None:
-    cost_check: Final = _background_cost_check()
-    if cost_check is None:
-        return None
-    outcome: Final = await _attempt_billing(settle, cost_check)
-    if not isinstance(outcome, _BillingFailed):
-        return outcome
-    verbose_proxy_logger.warning(
-        "Billing a finished background response failed, retrying in background: %s", outcome.error
-    )
-    _schedule_billing_retry(settle, cost_check, retry_delays)
-    return None
-
-
-def _report_charge(charge: _BilledCharge | None, fastapi_response: Response) -> None:
-    if charge is None or charge.cost is None:
-        return
-    billed_headers: Final = cost_headers(charge.cost, charge.logging_obj)
-    fastapi_response.headers.update({name: value for name, value in billed_headers.items() if value is not None})
-
-
-def _caller_may_address_response(
-    response_id: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: "ProxyLogging"
-) -> bool:
-    security_hook: Final = proxy_logging_obj.get_proxy_hook("responses_id_security")
-    if not isinstance(security_hook, ResponsesIDSecurity):
-        return True
-    try:
-        security_hook.authorize_response_id(response_id, user_api_key_dict)
-    except HTTPException:
-        return False
-    return True
-
-
 def _without_managed_background_marker(request_data: Mapping[str, object]) -> Mapping[str, object]:
     metadata: Final = request_data.get("litellm_metadata")
     if not isinstance(metadata, Mapping):
@@ -1035,58 +874,6 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
             if key != MANAGED_BACKGROUND_RESPONSE_METADATA_KEY
         },
     }
-
-
-def _streamed_background_data_generator(
-    select_data_generator: Callable[..., AsyncIterator[str | bytes]],
-    proxy_logging_obj: "ProxyLogging",
-    response: object,
-    user_api_key_dict: UserAPIKeyAuth,
-    request_data: dict[str, object],
-    request: Request | None = None,
-) -> AsyncIterator[str | bytes]:
-    chunks: Final = select_data_generator(
-        response=response, user_api_key_dict=user_api_key_dict, request_data=request_data, request=request
-    )
-    managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
-    if managed_files_hook is None:
-        return chunks
-    track_untracked: Final = partial(
-        managed_files_hook.track_untracked_background_response,
-        user_api_key_dict=user_api_key_dict,
-        request_tags=_background_response_spend_tags(request_data),
-    )
-    return _bill_streamed_background_response(response, chunks, track_untracked)
-
-
-async def _bill_streamed_background_response(
-    stream: object,
-    chunks: AsyncIterator[str | bytes],
-    track_untracked: Callable[[str, ResponsesAPIResponse], Awaitable[bool]],
-) -> AsyncIterator[str | bytes]:
-    async for chunk in chunks:
-        completed: object = ProxyBaseLLMRequestProcessing.extract_completed_responses_response(stream)
-        if not isinstance(completed, ResponsesAPIResponse):
-            yield chunk
-            continue
-        await _bill_finished_stream(completed, track_untracked)
-        yield chunk
-        async for remaining_chunk in chunks:
-            yield remaining_chunk
-        return
-    late_completed: Final = ProxyBaseLLMRequestProcessing.extract_completed_responses_response(stream)
-    if isinstance(late_completed, ResponsesAPIResponse):
-        await _bill_finished_stream(late_completed, track_untracked)
-
-
-async def _bill_finished_stream(
-    response: ResponsesAPIResponse, track_untracked: Callable[[str, ResponsesAPIResponse], Awaitable[bool]]
-) -> None:
-    if not is_background_response(response):
-        return
-    await _settle_background_billing(
-        lambda cost_check: cost_check.bill_if_finished(response.id, response, partial(track_untracked, response.id))
-    )
 
 
 @router.delete(
@@ -1169,11 +956,6 @@ async def delete_response(
     # Normal provider response flow
     data: Final = await read_request_body(request=request)
     data["response_id"] = response_id
-    charge: Final = (
-        await _settle_background_billing(lambda cost_check: cost_check.bill_from_deployment(response_id))
-        if _caller_may_address_response(response_id, user_api_key_dict, proxy_logging_obj)
-        else None
-    )
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
         deleted: Final = await processor.base_process_llm_request(
@@ -1201,7 +983,6 @@ async def delete_response(
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
-    _report_charge(charge, fastapi_response)
     return deleted
 
 
@@ -1696,7 +1477,6 @@ async def cancel_response(
 
     # Normal provider response flow
     data: Final = await read_request_body(request=request)
-    read_settles_billing: Final = not carries_client_side_overrides(data)
     data["response_id"] = response_id
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
@@ -1725,13 +1505,6 @@ async def cancel_response(
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
-    await _bill_finished_background_response(
-        response=response,
-        response_id=response_id,
-        user_api_key_dict=user_api_key_dict,
-        fastapi_response=fastapi_response,
-        read_settles_billing=read_settles_billing,
-    )
     return response
 
 

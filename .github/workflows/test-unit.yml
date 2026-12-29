@@ -151,23 +151,12 @@ jobs:
             job-timeout-minutes: 60
             dist: loadscope
 
-          - shard: enterprise-routing
+          - shard: routing
             test-path: |-
               tests/unit/google_genai
               tests/unit/router_strategy
               tests/unit/router_utils
               tests/unit/proxy/common_utils/test_cache_aware_routing.py
-              tests/unit/enterprise/enterprise_callbacks/send_emails
-              tests/unit/enterprise/proxy/test_afile_retrieve_returns_unified_id.py
-              tests/unit/enterprise/proxy/test_batch_retrieve_input_file_id.py
-              tests/unit/enterprise/proxy/test_batch_retrieve_registers_missing_output_file_id.py
-              tests/unit/enterprise/proxy/test_batch_retrieve_returns_unified_input_file_id.py
-              tests/unit/enterprise/proxy/test_batch_update_db_managed_output_file_id.py
-              tests/unit/enterprise/proxy/test_deleted_file_returns_403_not_404.py
-              tests/unit/enterprise/proxy/test_enterprise_routes.py
-              tests/unit/enterprise/proxy/test_file_deletion_blocking.py
-              tests/unit/enterprise/proxy/test_managed_files_access_check.py
-              tests/unit/enterprise/proxy/test_managed_files_hook.py
             python-version: "3.12"
             workers: 4
             reruns: 2
@@ -448,12 +437,8 @@ jobs:
             job-timeout-minutes: 60
             dist: loadscope
 
-          - shard: enterprise-repositories-secrets
+          - shard: repositories-secrets
             test-path: >-
-              tests/unit/enterprise/enterprise_callbacks/test_callback_controls.py
-              tests/unit/enterprise/enterprise_callbacks/test_llm_guard.py
-              tests/unit/enterprise/enterprise_callbacks/test_pagerduty_alerting.py
-              tests/unit/enterprise/enterprise_callbacks/test_secret_detection.py
               tests/unit/integration_support
               tests/unit/models
               tests/unit/repositories
@@ -490,7 +475,6 @@ jobs:
               tests/unit/proxy/hooks
               tests/unit/proxy/policy_engine
               tests/unit/proxy/client
-              --ignore=tests/unit/proxy/hooks/test_banned_keyword_list.py
               --ignore=tests/unit/proxy/hooks/test_unit_test_max_model_budget_limiter.py
             python-version: "3.12"
             workers: 4
@@ -598,11 +582,9 @@ jobs:
               tests/unit/proxy/experimental
               tests/unit/proxy/common_utils
               --ignore=tests/unit/proxy/common_utils/test_cache_aware_routing.py
-              --ignore=tests/unit/proxy/common_utils/test_check_batch_cost.py
-              --ignore=tests/unit/proxy/common_utils/test_check_responses_cost.py
               --ignore=tests/unit/proxy/common_utils/test_proxy_encrypt_decrypt.py
               --ignore=tests/unit/proxy/common_utils/test_realtime_cache.py
-              tests/unit/proxy/enterprise_billing
+              tests/unit/proxy/sso
               tests/unit/proxy/types_utils
               tests/unit/proxy/logging_endpoints
               tests/unit/gateway
@@ -671,32 +653,6 @@ jobs:
             timeout-minutes: 20
             job-timeout-minutes: 60
             dist: loadscope
-
-          - shard: enterprise-package
-            test-path: |-
-              tests/unit/enterprise/integrations
-              tests/unit/enterprise/proxy/auth
-              tests/unit/enterprise/proxy/guardrails
-              tests/unit/enterprise/proxy/management_endpoints
-              tests/unit/enterprise/proxy/test_audit_logging_endpoints.py
-              tests/unit/enterprise/proxy/test_liteadmin.py
-              tests/unit/enterprise/enterprise_callbacks/test_prometheus_logging_callbacks.py
-            python-version: "3.12"
-            workers: 4
-            reruns: 0
-            timeout-minutes: 20
-            job-timeout-minutes: 60
-            dist: loadscope
-
-          - shard: enterprise-managed-files
-            test-path: >-
-              tests/unit/enterprise/proxy/hooks
-            python-version: "3.12"
-            workers: 4
-            reruns: 0
-            timeout-minutes: 20
-            job-timeout-minutes: 60
-            dist: load
 
           - shard: responses-caching-types
             test-path: |-
@@ -883,7 +839,6 @@ jobs:
 
           - shard: guardrails-hooks
             test-path: |-
-              tests/unit/proxy/hooks/test_banned_keyword_list.py
               tests/unit/proxy/test_proxy_setting_guardrails.py
               tests/unit/proxy/test_unit_test_proxy_hooks.py
             python-version: "3.12"
@@ -910,8 +865,6 @@ jobs:
               tests/unit/proxy/test_proxy_server_exception_mapping.py
               tests/unit/proxy/lens
               tests/unit/proxy/auth/test_models_fallback_endpoint.py
-              tests/unit/proxy/common_utils/test_check_batch_cost.py
-              tests/unit/proxy/common_utils/test_check_responses_cost.py
               tests/unit/proxy/common_utils/test_realtime_cache.py
               tests/unit/proxy/google_endpoints/test_gemini_agents_endpoints.py
               tests/unit/proxy/google_endpoints/test_google_endpoint_routing.py
@@ -1064,7 +1017,7 @@ jobs:
             --timeout="${TEST_TIMEOUT_SECONDS}" \
             --rerun-except "from pytest-timeout" \
             --durations=20 \
-            --cov=./litellm --cov=./enterprise/litellm_enterprise \
+            --cov=./litellm \
             --cov-report=xml:coverage.xml \
             --cov-config=pyproject.toml
           status=$?

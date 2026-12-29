@@ -2887,10 +2887,12 @@ async def _email_free_to_store(prisma_client: PrismaClient, user_email: str | No
     return user_email
 
 
-async def email_belongs_to_another_user(prisma_client: PrismaClient, user_email: str, user_id: str) -> bool:
+async def email_belongs_to_another_user(
+    prisma_client: PrismaClient, user_email: str, user_id: str, *, use_writer: bool = False
+) -> bool:
     if _email_fallback_links_any_user():
         return False
-    holder: Final = await _user_table(UserRepository(prisma_client)).find_first(
+    holder: Final = await _user_table(UserRepository(prisma_client, use_writer=use_writer)).find_first(
         where={"user_email": email_equals(user_email), "user_id": {"not": user_id}},
     )
     return holder is not None

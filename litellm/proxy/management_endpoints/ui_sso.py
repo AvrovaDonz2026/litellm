@@ -67,7 +67,6 @@ from litellm.constants import (
     MICROSOFT_USER_LAST_NAME_ATTRIBUTE,
 )
 from litellm.litellm_core_utils.core_helpers import (
-    as_object_list,
     as_str_mapping,
     attribute_or_none,
 )
@@ -154,7 +153,7 @@ from litellm.proxy.management_endpoints.types import (
     get_litellm_user_role,
     is_valid_litellm_user_role,
 )
-from litellm.proxy.sso import missing_settings
+from litellm.proxy.sso import is_oidc_enabled, nested_claim_value, oidc_readiness_errors, require_oidc_settings
 from litellm.proxy.utils import (
     PrismaClient,
     ProxyLogging,
@@ -510,43 +509,20 @@ def _sso_result_to_dict(result: CustomOpenID | OpenID | dict[str, object]) -> di
     return {}
 
 
-def _get_nested_claim_value(data: Mapping[str, object], claim_path: str) -> object:
-    """Resolve a dot-notation claim path against an SSO result dict.
-
-    Unlike ``get_nested_value``, this does not strip a leading ``metadata.``
-    prefix, since OIDC claims may legitimately use ``metadata`` as a top-level
-    key.
-    """
-    if not claim_path:
-        return None
-    if claim_path in data:
-        return data[claim_path]
-    placeholder: Final = "\x00"
-    parts = claim_path.replace("\\.", placeholder).split(".")
-    parts = [p.replace(placeholder, ".") for p in parts]
-    current: object = data
-    for part in parts:
-        if isinstance(current, dict) and part in current:
-            current = current[part]
-        else:
-            return None
-    return current
-
-
 def _extract_sso_claim_value(result: CustomOpenID | OpenID | dict[str, object], claim_path: str) -> object:
     extra_fields: Final = getattr(result, "extra_fields", None)
     if isinstance(extra_fields, dict):
         if claim_path in extra_fields:
             return extra_fields[claim_path]
-        nested: Final = _get_nested_claim_value(extra_fields, claim_path)
+        nested: Final = nested_claim_value(extra_fields, claim_path)
         if nested is not None:
             return nested
 
     if isinstance(result, dict):
-        return _get_nested_claim_value(result, claim_path)
+        return nested_claim_value(result, claim_path)
 
     result_dict: Final = _sso_result_to_dict(result)
-    return _get_nested_claim_value(result_dict, claim_path)
+    return nested_claim_value(result_dict, claim_path)
 
 
 def _set_nested_metadata_value(metadata: dict[str, object], key_path: str, value: object) -> None:
@@ -791,7 +767,12 @@ async def cli_sso_start(request: Request):
 
     verification_uri_complete: Final[str | None] = (
         (
-            get_custom_url(request_base_url=str(request.base_url), route="sso/key/generate")
+            get_custom_url(
+                request_base_url=require_oidc_settings().public_base_url
+                if is_oidc_enabled()
+                else str(request.base_url),
+                route="sso/key/generate",
+            )
             + "?"
             + urlencode(
                 {
@@ -905,12 +886,12 @@ def normalize_email(email: str | None) -> str | None:
 
 
 def _check_dashboard_email_domain(user_email: str | None, *, require_email: bool = False) -> None:
-    configured: Final = os.getenv("ALLOWED_EMAIL_DOMAINS")
-    if configured is None or (user_email is None and not require_email):
+    configured: Final = os.getenv("ALLOWED_EMAIL_DOMAINS", "")
+    allowed_domains: Final = [domain.strip().lower() for domain in configured.split(",") if domain.strip()]
+    if not allowed_domains or (user_email is None and not require_email):
         return
 
-    email_domain: Final = (user_email or "").partition("@")[2]
-    allowed_domains: Final = configured.split(",")
+    email_domain: Final = (user_email or "").partition("@")[2].strip().lower()
     if not email_domain or email_domain not in allowed_domains:
         raise HTTPException(
             status_code=401,
@@ -1150,40 +1131,6 @@ async def _verify_generic_sso_or_fall_back_to_id_token(
         )
 
 
-async def _raise_if_sso_exceeds_free_user_limit(premium_user: bool, prisma_client: PrismaClient | None) -> None:
-    """Free tier allows SSO for up to 5 billable users; beyond that requires an Enterprise license."""
-    if premium_user is True:
-        return
-    if prisma_client is None:
-        raise ProxyException(
-            message=CommonProxyErrors.db_not_connected_error.value,
-            type=ProxyErrorTypes.auth_error,
-            param="premium_user",
-            code=status.HTTP_403_FORBIDDEN,
-        )
-    billable_users: Final = await UserRepository(prisma_client).count_billable_users()
-    if billable_users and billable_users > 5:
-        raise ProxyException(
-            message="You must be a LiteLLM Enterprise user to use SSO for more than 5 users. If you have a license please set `LITELLM_LICENSE` in your env. If you want to obtain a license meet with us here: https://enterprise.litellm.ai/demo You are seeing this error message because You configured SSO (one of `MICROSOFT_CLIENT_ID`, `GOOGLE_CLIENT_ID`, `GENERIC_CLIENT_ID`, or SAML) in your env. Please unset it",
-            type=ProxyErrorTypes.auth_error,
-            param="premium_user",
-            code=status.HTTP_403_FORBIDDEN,
-        )
-
-
-@router.get("/sso/login", include_in_schema=False)
-async def oidc_login(request: Request, return_to: str | None = None) -> Response:
-    if is_admin_ui_disabled():
-        return admin_ui_disabled()
-    if missing_settings():
-        raise HTTPException(503, "OIDC is not configured")
-    from litellm.proxy.sso.oidc import login
-
-    response: Final = await login(request)
-    _persist_return_to_cookie(response, return_to, request)
-    return response
-
-
 @router.get("/sso/key/generate", tags=["experimental"], include_in_schema=False)
 async def google_login(
     request: Request,
@@ -1193,18 +1140,10 @@ async def google_login(
     return_to: str | None = None,
     user_code: str | None = None,
 ):
-    """
-    Create Proxy API Keys using Google Workspace SSO. Requires setting PROXY_BASE_URL in .env
-    PROXY_BASE_URL should be the your deployed proxy endpoint, e.g. PROXY_BASE_URL="https://litellm-production-7002.up.railway.app/"
-    Example:
-    """
     from litellm.proxy.proxy_server import (
         cli_sso_session_cache,
         general_settings,
-        premium_user,
-        prisma_client,
         saml_sso_cache,
-        user_custom_ui_sso_sign_in_handler,
     )
 
     microsoft_client_id: Final = os.getenv("MICROSOFT_CLIENT_ID", None)
@@ -1217,22 +1156,22 @@ async def google_login(
     if admin_ui_is_disabled and not is_cli_sso_login:
         return admin_ui_disabled()
 
-    ####### Check if user is a Enterprise / Premium User #######
-    if (
-        microsoft_client_id is not None
-        or google_client_id is not None
-        or generic_client_id is not None
-        or SAMLAuthHandler.is_saml_configured()
-    ):
-        await _raise_if_sso_exceeds_free_user_limit(premium_user, prisma_client)
-
-    ####### Detect DB + MASTER KEY in .env #######
     missing_env_vars: Final = show_missing_vars_in_env()
     if missing_env_vars is not None:
         return missing_env_vars
 
-    if not is_cli_sso_login and os.getenv("OIDC_ISSUER"):
-        return await oidc_login(request, return_to)
+    if is_cli_sso_login:
+        _get_cli_sso_flow_or_raise(login_id=key, cache=cli_sso_session_cache)
+    prefill: Final = (
+        user_code if _cli_sso_verification_uri_complete_enabled() and _is_valid_cli_sso_user_code(user_code) else None
+    )
+    if is_oidc_enabled():
+        from litellm.proxy.sso.oidc import login
+
+        response: Final = await login(cli_login_id=key if is_cli_sso_login else None, user_code=prefill)
+        if not is_cli_sso_login:
+            _persist_return_to_cookie(response, return_to, request)
+        return response
 
     # get url from request - always use regular callback, but set state for CLI
     redirect_url: Final = SSOAuthenticationHandler.get_redirect_url_for_sso(
@@ -1240,30 +1179,12 @@ async def google_login(
         sso_callback_route="sso/callback",
     )
 
-    if is_cli_sso_login:
-        _get_cli_sso_flow_or_raise(login_id=key, cache=cli_sso_session_cache)
-
     # Store CLI login handle in state for OAuth flow
     cli_state: Final[str | None] = SSOAuthenticationHandler.get_cli_state(
         source=source,
         key=key,
-        user_code=(user_code if _cli_sso_verification_uri_complete_enabled() else None),
+        user_code=prefill,
     )
-
-    # check if user defined a custom auth sso sign in handler, if yes, use it
-    if user_custom_ui_sso_sign_in_handler is not None:
-        try:
-            from litellm_enterprise.proxy.auth.custom_sso_handler import (
-                EnterpriseCustomSSOHandler,
-            )
-
-            return await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(
-                request=request,
-            )
-        except ImportError:
-            raise ValueError(
-                "Enterprise features are not available. Custom UI SSO sign-in requires LiteLLM Enterprise."
-            )
 
     if (
         microsoft_client_id is None
@@ -2321,41 +2242,58 @@ async def _sso_provider_callback(
 
 
 async def _oidc_callback(request: Request) -> Response:
-    from litellm.proxy.proxy_server import general_settings_view, master_key
+    from litellm.proxy.proxy_server import cli_sso_session_cache, general_settings_view, master_key, prisma_client
     from litellm.proxy.sso.oidc import STATE_COOKIE_NAME, verified_claims
-    from litellm.proxy.sso.users import provision_user, verified_email
+    from litellm.proxy.sso.users import groups_from_claims, provision_user, verified_email
 
-    if is_admin_ui_disabled():
+    if not master_key or prisma_client is None:
+        raise HTTPException(503, "OIDC requires a database and master key")
+    settings: Final = require_oidc_settings()
+    verified: Final = await verified_claims(request, settings)
+    login_id: Final = verified.cli_login_id
+    if login_id is None and is_admin_ui_disabled():
         return admin_ui_disabled()
-    if missing_settings() or not master_key:
-        raise HTTPException(503, "OIDC is not configured")
-    claims: Final = await verified_claims(request)
+    flow: Final = _get_cli_sso_flow_or_raise(login_id, cli_sso_session_cache) if login_id is not None else None
+    claims: Final = verified.claims
     _check_dashboard_email_domain(verified_email(claims), require_email=True)
     raw_mode: Final = general_settings_view().get("ui_access_mode")
     mode: Final = raw_mode if isinstance(raw_mode, str) else as_str_mapping(raw_mode)
+    field: Final = mode.get("sso_group_jwt_field") if isinstance(mode, Mapping) else None
+    group_field: Final = field if isinstance(field, str) and field else "groups"
     if isinstance(mode, Mapping) and mode.get("type") == "restricted_sso_group":
-        field: Final = mode.get("sso_group_jwt_field") or "groups"
-        groups: Final = as_object_list(claims.get(field)) if isinstance(field, str) else None
-        if not groups or mode.get("restricted_sso_group") not in groups:
+        required: Final = mode.get("restricted_sso_group")
+        if not isinstance(required, str) or required.strip() not in groups_from_claims(claims, group_field):
             raise HTTPException(403, "Required SSO group missing")
-    user: Final = await provision_user(claims)
-    if check_is_admin_only_access(mode or {}) and not has_admin_ui_access(user.user_role or ""):
-        raise HTTPException(403, "Dashboard access requires an administrator")
-    response: Final = await SSOAuthenticationHandler.dashboard_session(
-        request,
-        SSOUserDefinedValues(
-            user_id=user.user_id,
-            user_role=user.user_role,
+    user: Final = await provision_user(claims, settings, group_field=group_field)
+    if login_id is not None and flow is not None:
+        response: Response = await _store_cli_session(
+            key=login_id,
+            flow=flow,
+            result=dict(claims),
+            user_info=user,
             user_email=user.user_email,
-            models=_OIDC_USER_MODELS_ADAPTER.validate_python(attribute_or_none(user, "models")) or [],
-            max_budget=user.max_budget,
-            budget_duration=user.budget_duration,
-        ),
-        mode,
-        request.cookies.get("litellm_cp_return_to"),
-        None,
-    )
-    response.delete_cookie(STATE_COOKIE_NAME, path=urlparse(os.environ["OIDC_REDIRECT_URI"]).path, secure=True)
+            prisma_client=prisma_client,
+            cli_sso_session_cache=cli_sso_session_cache,
+            prefill_user_code=verified.user_code,
+            base_url=settings.public_base_url,
+        )
+    else:
+        response = await SSOAuthenticationHandler.dashboard_session(
+            request,
+            SSOUserDefinedValues(
+                user_id=user.user_id,
+                user_role=user.user_role,
+                user_email=user.user_email,
+                models=_OIDC_USER_MODELS_ADAPTER.validate_python(attribute_or_none(user, "models")) or [],
+                max_budget=user.max_budget,
+                budget_duration=user.budget_duration,
+            ),
+            mode,
+            request.cookies.get("litellm_cp_return_to"),
+            None,
+            oidc_base_url=settings.public_base_url,
+        )
+    response.delete_cookie(STATE_COOKIE_NAME, path=settings.cookie_path, secure=True)
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -2363,7 +2301,7 @@ async def _oidc_callback(request: Request) -> Response:
 @router.get("/sso/callback", tags=["experimental"], include_in_schema=False)
 async def auth_callback(request: Request, state: str | None = None):
     """Verify login"""
-    if os.getenv("OIDC_ISSUER") and not (state and state.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:")):
+    if is_oidc_enabled():
         return await _oidc_callback(request)
 
     oauth_error: Final = request.query_params.get("error")
@@ -2470,6 +2408,8 @@ async def auth_callback(request: Request, state: str | None = None):
 @router.get("/sso/saml/login", tags=["experimental"], include_in_schema=False)
 async def saml_login(request: Request, return_to: str | None = None):
     """SP-initiated SAML login. Redirects the user to the configured IdP."""
+    if is_oidc_enabled():
+        raise HTTPException(404, "Not Found")
     from litellm.proxy.proxy_server import saml_sso_cache
 
     if is_admin_ui_disabled():
@@ -2481,6 +2421,8 @@ async def saml_login(request: Request, return_to: str | None = None):
 @router.get("/sso/saml/metadata", tags=["experimental"], include_in_schema=False)
 async def saml_metadata(request: Request):
     """Service Provider metadata XML, for registering this proxy at the IdP."""
+    if is_oidc_enabled():
+        raise HTTPException(404, "Not Found")
     from litellm.proxy.proxy_server import saml_sso_cache
 
     metadata: Final = await SAMLAuthHandler.build_sp_metadata(request=request, cache=saml_sso_cache)
@@ -2490,11 +2432,12 @@ async def saml_metadata(request: Request):
 @router.post("/sso/saml/callback", tags=["experimental"], include_in_schema=False)
 async def saml_callback(request: Request):
     """Assertion Consumer Service. Validates the IdP assertion and issues a UI session."""
+    if is_oidc_enabled():
+        raise HTTPException(404, "Not Found")
     from litellm.proxy.proxy_server import (
         general_settings,
         jwt_handler,
         master_key,
-        premium_user,
         prisma_client,
         saml_sso_cache,
     )
@@ -2517,8 +2460,6 @@ async def saml_callback(request: Request):
         raise HTTPException(status_code=400, detail="Missing SAMLResponse in callback request.")
 
     user, retained = await SAMLAuthHandler.handle_acs(request=request, cache=saml_sso_cache, post_data=post_data)
-
-    await _raise_if_sso_exceeds_free_user_limit(premium_user, prisma_client)
 
     ui_access_mode: Final = general_settings.get("ui_access_mode", None)
     relay_state: Final = post_data.get("RelayState")
@@ -2643,8 +2584,6 @@ async def _complete_cli_sso_callback_session(
     prefill_user_code: str | None = None,
     sso_assertion: SSOIdentityAssertion | None = None,
 ):
-    from fastapi.responses import HTMLResponse
-
     from litellm.proxy.proxy_server import user_custom_sso
 
     user_id: Final = parsed_openid_result.get("user_id")
@@ -2670,9 +2609,41 @@ async def _complete_cli_sso_callback_session(
     await retain_sso_identity_assertion_for_ema(user_id=resolved_user_id, assertion=retained_assertion)
     await warn_if_id_jag_assertion_uncaptured(sso_assertion)
 
-    teams: list[str] = []
-    if hasattr(user_info, "teams") and user_info.teams:
-        teams = user_info.teams if isinstance(user_info.teams, list) else []
+    from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
+
+    await enroll_microsoft_subject(
+        request.scope.get("litellm_microsoft_interactive_subject"), resolved_user_id, prisma_client
+    )
+    return await _store_cli_session(
+        key=key,
+        flow=flow,
+        result=result,
+        user_info=user_info,
+        user_email=user_email,
+        prisma_client=prisma_client,
+        cli_sso_session_cache=cli_sso_session_cache,
+        prefill_user_code=prefill_user_code,
+        base_url=str(request.base_url),
+    )
+
+
+async def _store_cli_session(
+    *,
+    key: str,
+    flow: Mapping[str, object],
+    result: OpenID | dict[str, object],
+    user_info: LiteLLM_UserTable | NewUserResponse,
+    user_email: str | None,
+    prisma_client: PrismaClient,
+    cli_sso_session_cache: DualCache,
+    prefill_user_code: str | None,
+    base_url: str,
+) -> Response:
+    from fastapi.responses import HTMLResponse
+
+    resolved_user_id: Final = _require_sso_user_id(user_info.user_id)
+    memberships: Final = getattr(user_info, "teams", None)
+    teams: Final = memberships if isinstance(memberships, list) else []
 
     team_details: Final = await fetch_cli_sso_team_details(prisma_client=prisma_client, teams=teams)
     if team_details is None:
@@ -2680,11 +2651,6 @@ async def _complete_cli_sso_callback_session(
             status_code=500,
             detail="Could not resolve team model grants for this login. Please try again",
         )
-    from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
-
-    await enroll_microsoft_subject(
-        request.scope.get("litellm_microsoft_interactive_subject"), resolved_user_id, prisma_client
-    )
     resolved_teams: Final = _cli_sso_session_teams(team_details)
     team_choices: Final = _browser_team_choices(_CliSsoTeamChoiceFlow.model_validate(flow), team_details)
     attribution_metadata: Final = build_cli_sso_attribution_metadata(result=result)
@@ -2695,7 +2661,7 @@ async def _complete_cli_sso_callback_session(
             attribution_metadata=attribution_metadata,
         )
 
-    flow["session_data"] = {
+    session_data: Final = {
         "user_id": resolved_user_id,
         "user_role": user_info.user_role,
         "models": user_info.models if hasattr(user_info, "models") else [],
@@ -2704,10 +2670,17 @@ async def _complete_cli_sso_callback_session(
         "team_details": [detail.model_dump() for detail in team_details],
         "attribution_metadata": attribution_metadata,
     }
-    flow["sso_complete"] = True
     browser_complete_token: Final = secrets.token_urlsafe(32)
-    flow["browser_complete_token_hash"] = _hash_cli_sso_secret(browser_complete_token)
-    _set_cli_sso_flow(login_id=key, cache=cli_sso_session_cache, flow=flow)
+    _set_cli_sso_flow(
+        login_id=key,
+        cache=cli_sso_session_cache,
+        flow={
+            **flow,
+            "session_data": session_data,
+            "sso_complete": True,
+            "browser_complete_token_hash": _hash_cli_sso_secret(browser_complete_token),
+        },
+    )
 
     verbose_proxy_logger.info(
         "Stored CLI SSO session for user: %s, teams: %s, num_teams: %s",
@@ -2716,7 +2689,7 @@ async def _complete_cli_sso_callback_session(
         len(resolved_teams),
     )
     verify_url: Final = get_custom_url(
-        request_base_url=str(request.base_url),
+        request_base_url=base_url,
         route=f"sso/cli/complete/{key}",
     )
     return HTMLResponse(
@@ -3103,7 +3076,7 @@ async def sso_readiness():
 
     # Determine which SSO provider is configured
     configured_provider = None
-    if os.getenv("OIDC_ISSUER"):
+    if is_oidc_enabled():
         configured_provider = "oidc"
     elif google_client_id is not None:
         configured_provider = "google"
@@ -3121,7 +3094,19 @@ async def sso_readiness():
         }
 
     # Check required environment variables for the configured provider
-    missing_vars: Final = list(missing_settings()) if configured_provider == "oidc" else []
+    if configured_provider == "oidc":
+        errors: Final = oidc_readiness_errors()
+        if errors:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "status": "unhealthy",
+                    "sso_configured": True,
+                    "provider": "oidc",
+                    "invalid_settings": errors,
+                },
+            )
+    missing_vars: Final = []
 
     if configured_provider == "google":
         google_client_secret: Final = os.getenv("GOOGLE_CLIENT_SECRET", None)
@@ -3251,7 +3236,7 @@ def set_session_token_cookie(response: Response, request: Request, jwt_token: st
     response.set_cookie(
         key="token",
         value=jwt_token,
-        secure=IPAddressUtils.is_request_https(request),
+        secure=is_oidc_enabled() or IPAddressUtils.is_request_https(request),
         httponly=False,
         samesite="lax",
     )
@@ -3278,7 +3263,7 @@ def _persist_return_to_cookie(response: Response, return_to: str | None, request
             max_age=600,
             httponly=True,
             samesite="lax",
-            secure=IPAddressUtils.is_request_https(request),
+            secure=is_oidc_enabled() or IPAddressUtils.is_request_https(request),
         )
 
 
@@ -3874,10 +3859,6 @@ class SSOAuthenticationHandler:
         - The state parameter is used to pass data through the OAuth flow without changing the callback URL
         - user_code is appended only for the opt-in verification_uri_complete flow so the verify page can pre-fill it
         """
-        from litellm.constants import (
-            LITELLM_CLI_SESSION_TOKEN_PREFIX,
-        )
-
         if source == LITELLM_CLI_SOURCE_IDENTIFIER and key:
             if _is_valid_cli_sso_user_code(user_code):
                 return f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:{key}:{user_code}"
@@ -4049,12 +4030,13 @@ class SSOAuthenticationHandler:
         ui_access_mode: Mapping[str, object] | str | None,
         return_to: str | None,
         sso_assertion: SSOIdentityAssertion | None,
+        *,
+        oidc_base_url: str | None = None,
     ) -> RedirectResponse:
         from litellm.proxy.proxy_server import (
             general_settings_view,
             generate_key_helper_fn,
             master_key,
-            premium_user,
             redis_usage_cache,
             user_api_key_cache,
         )
@@ -4063,6 +4045,14 @@ class SSOAuthenticationHandler:
 
         prisma_client: Final = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
         user_email: Final = user_defined_values["user_email"]
+        user_id: Final = _require_sso_user_id(user_defined_values["user_id"])
+        user_role: Final = await check_and_update_if_proxy_admin_id(
+            user_role=user_defined_values["user_role"] or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+            user_id=user_id,
+            prisma_client=prisma_client,
+        )
+        if check_is_admin_only_access(ui_access_mode or {}) and not has_admin_ui_access(user_role):
+            raise HTTPException(403, "Dashboard access requires an administrator")
 
         response: Final = await generate_key_helper_fn(
             llm_router=None,
@@ -4074,74 +4064,39 @@ class SSOAuthenticationHandler:
             spend=0,
             team_id="litellm-dashboard",
             models=user_defined_values["models"],
-            user_id=_require_sso_user_id(user_defined_values["user_id"]),
+            user_id=user_id,
             user_email=user_defined_values["user_email"],
-            user_role=user_defined_values["user_role"],
-            max_budget=user_defined_values["max_budget"],
-            budget_duration=user_defined_values["budget_duration"],
+            user_role=user_role,
             table_name="key",
         )
 
         key = response["token"]
-        user_id = response["user_id"]
+        if oidc_base_url is None:
+            from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
 
-        user_role = user_defined_values["user_role"] or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
-        if user_id and isinstance(user_id, str):
-            user_role = await check_and_update_if_proxy_admin_id(
-                user_role=user_role, user_id=user_id, prisma_client=prisma_client
+            await enroll_microsoft_subject(
+                request.scope.get("litellm_microsoft_interactive_subject"), user_id, prisma_client
             )
-
-        verbose_proxy_logger.debug("user_role: %s; ui_access_mode: %s", user_role, ui_access_mode)
-        ## CHECK IF ROLE ALLOWED TO USE PROXY ##
-        is_admin_only_access: Final = check_is_admin_only_access(ui_access_mode or {})
-        if is_admin_only_access:
-            has_access: Final = has_admin_ui_access(user_role or "")
-            if not has_access:
-                raise HTTPException(
-                    status_code=401,
-                    detail={
-                        "error": f"User not allowed to access proxy. User role={user_role}, proxy mode={ui_access_mode}"
-                    },
-                )
-
-        from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
-
-        await enroll_microsoft_subject(
-            request.scope.get("litellm_microsoft_interactive_subject"), user_id, prisma_client
-        )
-
-        if isinstance(user_id, str) and user_id:
             retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
             await retain_sso_identity_assertion_for_ema(user_id=user_id, assertion=retained_assertion)
             await warn_if_id_jag_assertion_uncaptured(sso_assertion)
 
         disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
-        litellm_dashboard_ui = get_custom_url(request_base_url=str(request.base_url), route="ui/")
+        litellm_dashboard_ui = get_custom_url(request_base_url=oidc_base_url or str(request.base_url), route="ui/")
 
         if get_secret_bool("EXPERIMENTAL_UI_LOGIN"):
-            _user_info: LiteLLM_UserTable | None = None
-            if user_defined_values is not None and user_defined_values["user_id"] is not None:
-                _user_info = LiteLLM_UserTable(
-                    user_id=user_defined_values["user_id"],
-                    user_role=user_defined_values["user_role"] or user_role,
-                    models=[],
-                    max_budget=litellm.max_ui_session_budget,
-                )
-            if _user_info is None:
-                raise HTTPException(
-                    status_code=401,
-                    detail={"error": "User Information is required for experimental UI login"},
-                )
-
+            _user_info: Final = LiteLLM_UserTable(
+                user_id=user_id, user_role=user_role, models=[], max_budget=litellm.max_ui_session_budget
+            )
             key = ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(_user_info)
 
         returned_ui_token_object: Final = ReturnedUITokenObject(
-            user_id=cast(str, user_id),
+            user_id=user_id,
             key=key,
             user_email=user_email,
             user_role=user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
             login_method="sso",
-            premium_user=premium_user,
+            premium_user=False,
             auth_header_name=str(general_settings_view().get("litellm_key_header_name", "Authorization")),
             disabled_non_admin_personal_key_creation=disabled_non_admin_personal_key_creation,
             server_root_path=get_server_root_path(),
@@ -4874,7 +4829,7 @@ class MicrosoftSSOHandler:
         """
         Extract app roles from the Microsoft Entra ID (Azure AD) id_token JWT.
 
-        App roles are assigned in the Azure AD Enterprise Application and appear
+        App roles are assigned in the Azure AD application and appear
         in the 'app_roles' claim of the id_token.
 
         Args:
@@ -4925,7 +4880,6 @@ class MicrosoftSSOHandler:
         try:
             async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.SSO_HANDLER)
 
-            # Handle MSFT Enterprise Application Groups
             service_principal_id: Final = os.getenv("MICROSOFT_SERVICE_PRINCIPAL_ID", None)
             service_principal_group_ids: list[str] | None = []
             service_principal_teams: list[MicrosoftServicePrincipalTeam] | None = []
@@ -5026,9 +4980,6 @@ class MicrosoftSSOHandler:
         """
         Gets the groups belonging to the Service Principal Application
 
-        Service Principal Id is an `Enterprise Application` in Azure AD
-
-        Users use Enterprise Applications to manage Groups and Users on Microsoft Entra ID
         """
         base_url: Final = MicrosoftSSOHandler.get_graph_api_base_url()
         # Endpoint to get app role assignments for the given service principal
@@ -5144,34 +5095,17 @@ class GoogleSSOHandler:
 def _raise_if_sso_debug_disabled() -> None:
     """The debug routes run the browser-redirect SSO flow, so they cannot carry a
     bearer credential; an explicit opt-in flag is the only way to gate them."""
-    if get_secret_bool("ENABLE_SSO_DEBUG") is not True:
+    if is_oidc_enabled() or get_secret_bool("ENABLE_SSO_DEBUG") is not True:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
 
 @router.get("/sso/debug/login", tags=["experimental"], include_in_schema=False)
 async def debug_sso_login(request: Request):
-    """
-    Create Proxy API Keys using Google Workspace SSO. Requires setting PROXY_BASE_URL in .env
-    PROXY_BASE_URL should be the your deployed proxy endpoint, e.g. PROXY_BASE_URL="https://litellm-production-7002.up.railway.app/"
-    Example:
-    """
     _raise_if_sso_debug_disabled()
-
-    from litellm.proxy.proxy_server import premium_user
 
     microsoft_client_id: Final = os.getenv("MICROSOFT_CLIENT_ID", None)
     google_client_id: Final = os.getenv("GOOGLE_CLIENT_ID", None)
     generic_client_id: Final = os.getenv("GENERIC_CLIENT_ID", None)
-
-    ####### Check if user is a Enterprise / Premium User #######
-    if microsoft_client_id is not None or google_client_id is not None or generic_client_id is not None:
-        if premium_user is not True:
-            raise ProxyException(
-                message="You must be a LiteLLM Enterprise user to use SSO. If you have a license please set `LITELLM_LICENSE` in your env. If you want to obtain a license meet with us here: https://enterprise.litellm.ai/demo You are seeing this error message because You set one of `MICROSOFT_CLIENT_ID`, `GOOGLE_CLIENT_ID`, or `GENERIC_CLIENT_ID` in your env. Please unset this",
-                type=ProxyErrorTypes.auth_error,
-                param="premium_user",
-                code=status.HTTP_403_FORBIDDEN,
-            )
 
     # get url from request
     redirect_url: Final = SSOAuthenticationHandler.get_redirect_url_for_sso(
