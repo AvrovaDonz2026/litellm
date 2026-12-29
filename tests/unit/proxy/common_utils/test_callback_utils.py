@@ -891,17 +891,16 @@ def test_initialize_callbacks_on_proxy_applies_its_settings_to_a_single_string_e
 
 
 @pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
-def test_initialize_callbacks_on_proxy_loads_a_premium_only_single_string_entry_for_a_premium_user(
+def test_initialize_callbacks_on_proxy_rejects_removed_enterprise_callback_for_a_premium_user(
     probe_config_path: str, as_list: bool
 ):
-    initialize_callbacks_on_proxy(
-        value=["openai_moderations"] if as_list else "openai_moderations",
-        premium_user=True,
-        config_file_path=probe_config_path,
-        litellm_settings={},
-    )
-
-    assert _loaded_callback_names() == ("ENTERPRISE_OpenAI_Moderation",)
+    with pytest.raises(ValueError, match="openai_moderations is unavailable"):
+        initialize_callbacks_on_proxy(
+            value=["openai_moderations"] if as_list else "openai_moderations",
+            premium_user=True,
+            config_file_path=probe_config_path,
+            litellm_settings={},
+        )
 
 
 def _credential(name: str, values: dict[str, object]) -> CredentialItem:

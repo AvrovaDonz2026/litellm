@@ -56,7 +56,6 @@ def stage_standalone_distribution(source: Path, destination: Path, *, package: s
     def ignored_sources(directory: str, names: list[str]) -> set[str]:
         workspace_sources: Final = (
             {
-                "enterprise",
                 "proxy-extras",
                 "packaging",
                 "rust",

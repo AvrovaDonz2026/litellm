@@ -99,7 +99,8 @@ proxy = [
     "httpx2>=2.10.0,<3",
     "pydantic>=2.12.0,<3",
     "litellm-proxy-extras==0.4.131",
-    "litellm-enterprise==0.1.98",
+    "authlib>=1.6.9,<2",
+    "itsdangerous>=2.2,<3",
     "RestrictedPython>=8.5,<9.0",
     "rich>=13.9.4,<14.0",
     "InquirerPy>=0.3.4,<1.0",
@@ -357,7 +358,6 @@ source-exclude = [
     "litellm/scripts",
     "litellm/runtime",
     "litellm/schema.prisma",
-    "litellm/enterprise",
     "litellm/proxy-extras",
     "litellm/packaging",
     "litellm/deploy",
@@ -437,11 +437,9 @@ meteorjson = "2026-12-09T17:07:00Z"
 litellm-runtime = { workspace = true }
 litellm-proxy = { workspace = true }
 litellm-proxy-extras = { workspace = true }
-litellm-enterprise = { workspace = true }
 
 [tool.uv.workspace]
 members = [
-    "litellm/enterprise",
     "litellm/proxy-extras",
     "litellm/packaging/litellm-proxy",
     "litellm/packaging/litellm-runtime",
