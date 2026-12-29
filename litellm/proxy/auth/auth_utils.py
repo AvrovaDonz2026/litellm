@@ -37,6 +37,7 @@ from litellm.llms.azure.passthrough.transformation import azure_router_model_in_
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
 from litellm.proxy.common_utils.http_parsing_utils import extract_nested_form_metadata
+from litellm.proxy.sso import missing_settings
 from litellm.router_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
@@ -1933,6 +1934,7 @@ def has_user_setup_sso() -> bool:
         or generic_client_id is not None
         or bool(saml_idp_metadata_url)
         or bool(saml_idp_metadata_xml)
+        or bool(os.getenv("OIDC_ISSUER"))
     )
 
 
@@ -1990,7 +1992,13 @@ def is_sso_provider_fully_configured() -> bool:
     client id for an unused provider can never mask a different, fully
     configured provider that would otherwise satisfy this gate.
     """
-    return _is_google_ready() or _is_microsoft_ready() or _is_generic_oauth_ready() or _is_saml_ready()
+    return (
+        _is_google_ready()
+        or _is_microsoft_ready()
+        or _is_generic_oauth_ready()
+        or _is_saml_ready()
+        or not missing_settings()
+    )
 
 
 def get_customer_user_header_from_mapping(user_id_mapping) -> list | None:
