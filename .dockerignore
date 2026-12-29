@@ -22,6 +22,9 @@ hive-mind-prompt-*.txt
 
 # Python virtual environments and version managers
 .venv/
+.venv-typecheck/
+litellm/rust/
+litellm/packaging/
 venv/
 **/.venv/
 **/venv/

@@ -144,7 +144,6 @@ def initialize_callbacks_on_proxy(
     from litellm.litellm_core_utils.logging_callback_manager import (
         LoggingCallbackManager,
     )
-    from litellm.proxy.proxy_server import prisma_client
 
     verbose_proxy_logger.debug("%sinitializing callbacks=%s on proxy%s", blue_color_code, value, reset_color_code)
     if isinstance(value, list):
@@ -228,22 +227,13 @@ def initialize_callbacks_on_proxy(
 
                 _secret_detection_object = _ENTERPRISE_SecretDetection()
                 imported_list.append(_secret_detection_object)
-            elif isinstance(callback, str) and callback == "openai_moderations":
-                try:
-                    from enterprise.enterprise_hooks.openai_moderation import (
-                        ENTERPRISE_OpenAI_Moderation,
-                    )
-                except ImportError:
-                    raise Exception(
-                        "Trying to use OpenAI Moderations Check,"
-                        + CommonProxyErrors.missing_enterprise_package_docker.value
-                    )
-
-                if premium_user is not True:
-                    raise Exception("Trying to use OpenAI Moderations Check" + CommonProxyErrors.not_premium_user.value)
-
-                openai_moderations_object = ENTERPRISE_OpenAI_Moderation()
-                imported_list.append(openai_moderations_object)
+            elif isinstance(callback, str) and callback in (
+                "openai_moderations",
+                "google_text_moderation",
+                "blocked_user_check",
+                "banned_keywords",
+            ):
+                raise ValueError(f"Enterprise callback {callback} is unavailable in this build")
             elif isinstance(callback, str) and callback == "lakera_prompt_injection":
                 from litellm.proxy.guardrails.guardrail_hooks.lakera_ai import (
                     lakeraAI_Moderation,
@@ -263,22 +253,6 @@ def initialize_callbacks_on_proxy(
 
                 aporia_guardrail_object = AporiaGuardrail()
                 imported_list.append(aporia_guardrail_object)
-            elif isinstance(callback, str) and callback == "google_text_moderation":
-                try:
-                    from enterprise.enterprise_hooks.google_text_moderation import (
-                        ENTERPRISE_GoogleTextModeration,
-                    )
-                except ImportError:
-                    raise Exception(
-                        "Trying to use Google Text Moderation,"
-                        + CommonProxyErrors.missing_enterprise_package_docker.value
-                    )
-
-                if premium_user is not True:
-                    raise Exception("Trying to use Google Text Moderation" + CommonProxyErrors.not_premium_user.value)
-
-                google_text_moderation_obj = ENTERPRISE_GoogleTextModeration()
-                imported_list.append(google_text_moderation_obj)
             elif isinstance(callback, str) and callback == "llmguard_moderations":
                 try:
                     from litellm_enterprise.enterprise_callbacks.llm_guard import (
@@ -292,36 +266,6 @@ def initialize_callbacks_on_proxy(
 
                 llm_guard_moderation_obj = _ENTERPRISE_LLMGuard()
                 imported_list.append(llm_guard_moderation_obj)
-            elif isinstance(callback, str) and callback == "blocked_user_check":
-                try:
-                    from enterprise.enterprise_hooks.blocked_user_list import (
-                        ENTERPRISE_BlockedUserList,
-                    )
-                except ImportError:
-                    raise Exception(
-                        "Trying to use Blocked User List" + CommonProxyErrors.missing_enterprise_package_docker.value
-                    )
-
-                if premium_user is not True:
-                    raise Exception("Trying to use ENTERPRISE BlockedUser" + CommonProxyErrors.not_premium_user.value)
-
-                blocked_user_list = ENTERPRISE_BlockedUserList(prisma_client=prisma_client)
-                imported_list.append(blocked_user_list)
-            elif isinstance(callback, str) and callback == "banned_keywords":
-                try:
-                    from enterprise.enterprise_hooks.banned_keywords import (
-                        ENTERPRISE_BannedKeywords,
-                    )
-                except ImportError:
-                    raise Exception(
-                        "Trying to use Banned Keywords" + CommonProxyErrors.missing_enterprise_package_docker.value
-                    )
-
-                if premium_user is not True:
-                    raise Exception("Trying to use ENTERPRISE BannedKeyword" + CommonProxyErrors.not_premium_user.value)
-
-                banned_keywords_obj = ENTERPRISE_BannedKeywords()
-                imported_list.append(banned_keywords_obj)
             elif isinstance(callback, str) and callback == "detect_prompt_injection":
                 from litellm.proxy.hooks.prompt_injection_detection import (
                     OPTIONAL_PromptInjectionDetection,
