@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name | quote }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: litellm
+          image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/litellm/config.yaml
+            - --port
+            - "4000"
+            {{- if .Values.tlsSecret }}
+            - --ssl_keyfile_path
+            - /etc/litellm/tls/tls.key
+            - --ssl_certfile_path
+            - /etc/litellm/tls/tls.crt
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ required "existingSecret must name an existing Secret" .Values.existingSecret | quote }}
+          {{- if .Values.caSecret }}
+          env:
+            - name: SSL_CERT_FILE
+              value: /etc/litellm/ca/ca.crt
+          {{- end }}
+          ports:
+            - containerPort: 4000
+          readinessProbe:
+            tcpSocket:
+              port: 4000
+          volumeMounts:
+            - name: config
+              mountPath: /etc/litellm/config.yaml
+              subPath: config.yaml
+              readOnly: true
+            {{- if .Values.caSecret }}
+            - name: ca
+              mountPath: /etc/litellm/ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tlsSecret }}
+            - name: tls
+              mountPath: /etc/litellm/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-config
+        {{- with .Values.caSecret }}
+        - name: ca
+          secret:
+            secretName: {{ . | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- with .Values.tlsSecret }}
+        - name: tls
+          secret:
+            secretName: {{ . | quote }}
+            items:
+              - key: tls.key
+                path: tls.key
+              - key: tls.crt
+                path: tls.crt
+        {{- end }}

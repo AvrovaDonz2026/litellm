@@ -1,0 +1,8 @@
+image:
+  repository: litellm-oidc
+  tag: "1.108.35"
+  pullPolicy: IfNotPresent
+existingSecret: litellm-oidc-env
+caSecret: ""
+tlsSecret: ""
+extraArgs: []
