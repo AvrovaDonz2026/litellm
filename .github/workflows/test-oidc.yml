@@ -1,0 +1,82 @@
+name: oidc
+
+on:
+  push:
+    branches:
+      - "lts/**"
+  pull_request:
+    branches:
+      - "lts/**"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oidc-tests:
+    name: oidc-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+
+      - name: Cache uv dependencies
+        uses: ./.github/actions/cache-uv-downloads
+
+      - name: Install dependencies
+        run: |
+          .github/scripts/uv_sync_with_retries.sh --frozen --no-install-project \
+            --group proxy-dev \
+            --extra proxy \
+            --extra proxy-runtime \
+            --extra extra_proxy \
+            --extra caching
+
+      - name: Cache Prisma binaries
+        uses: ./.github/actions/cache-prisma-binaries
+
+      - name: Generate Prisma client
+        run: uv run --no-sync prisma generate --schema litellm/proxy/schema.prisma
+
+      - name: Run OIDC unit tests
+        run: |
+          PYTHONPATH=. uv run --no-sync pytest --noconftest -o asyncio_mode=auto \
+            tests/unit/proxy/sso/test_oidc.py \
+            tests/unit/proxy/sso/test_users.py \
+            -v --tb=short
+          PYTHONPATH=. uv run --no-sync pytest --noconftest -o asyncio_mode=auto \
+            tests/unit/proxy/management_endpoints/test_ui_sso.py \
+            -k "oidc" \
+            -v --tb=short
+
+      - name: Lint OIDC modules and verify enterprise-free tree
+        run: |
+          uv run --no-sync ruff check litellm/proxy/sso/ tests/unit/proxy/sso/
+          uv run --no-sync ruff format --check litellm/proxy/sso/ tests/unit/proxy/sso/
+          if git grep -nE 'litellm[_-]enterprise|^(\s*)(from|import) (litellm\.)?enterprise(\.|[[:space:]]|$)' -- 'litellm/*.py' pyproject.toml; then
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+
+      - name: Validate OIDC Helm chart
+        run: |
+          helm lint helm/litellm-oidc
+          helm template litellm-oidc helm/litellm-oidc --set tlsSecret=tls --set caSecret=ca >/dev/null

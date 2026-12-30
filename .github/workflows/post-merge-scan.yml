@@ -73,8 +73,24 @@ jobs:
           tar xzf "$RUNNER_TEMP/grype.tar.gz" -C "$RUNNER_TEMP" grype
           chmod +x "$RUNNER_TEMP/grype"
 
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost
+          docker system prune -af
+          df -h
+
       - name: Build image
         run: docker build -f "$DOCKERFILE" -t "$IMAGE" .
+
+      - name: Prune Docker build cache
+        run: |
+          docker builder prune -af
+          df -h
 
       - name: Scan image for fixable HIGH/CRITICAL CVEs
         env:
