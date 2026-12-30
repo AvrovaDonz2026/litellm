@@ -17,6 +17,7 @@ from pydantic import SecretStr
 
 import litellm
 from litellm._uuid import uuid
+from litellm.caching.caching import DualCache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import LiteLLM_UserTable, NewUserResponse, ProxyException
 from litellm.proxy.auth.handle_jwt import JWTHandler
@@ -27,6 +28,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     MicrosoftSSOHandler,
     SSOAuthenticationHandler,
     _complete_cli_sso_callback_session,
+    _get_cli_sso_flow_cache_key,
     _insert_sso_user_or_find_concurrent_insert,
     _setup_team_mappings,
     _sync_user_role_from_jwt_role_map,
@@ -9815,11 +9817,18 @@ async def test_cli_funnel_reports_an_uncaptured_assertion(monkeypatch, caplog):
     assert "no usable id_token" in str(warnings[0])
 
 
-def _cli_callback_kwargs(flow):
+_CLI_CALLBACK_ID: Final = "cli-test-login-session"
+
+
+def _cached_cli_flow(cache: DualCache) -> object:
+    return cache.get_cache(key=_get_cli_sso_flow_cache_key(_CLI_CALLBACK_ID))
+
+
+def _cli_callback_kwargs():
     return {
         "request": _cli_callback_request(),
-        "key": "cli-login-id",
-        "flow": flow,
+        "key": _CLI_CALLBACK_ID,
+        "flow": {},
         "result": {"sub": "raw-idp-subject"},
         "parsed_openid_result": {
             "user_id": "raw-idp-subject",
@@ -9829,7 +9838,7 @@ def _cli_callback_kwargs(flow):
         "user_defined_values": None,
         "prisma_client": MagicMock(),
         "user_api_key_cache": MagicMock(),
-        "cli_sso_session_cache": MagicMock(),
+        "cli_sso_session_cache": DualCache(),
         "proxy_logging_obj": MagicMock(),
     }
 
@@ -9865,7 +9874,7 @@ async def test_cli_completion_drops_teams_whose_rows_no_longer_exist():
     )
 
     live_detail = CliSsoTeamDetail(team_id="team-live", team_alias="Live", team_models=("gpt-4.1",))
-    flow = {}
+    kwargs: Final = _cli_callback_kwargs()
     with (
         patch(
             "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
@@ -9884,11 +9893,13 @@ async def test_cli_completion_drops_teams_whose_rows_no_longer_exist():
             AsyncMock(),
         ),
     ):
-        response = await _complete_cli_sso_callback_session(**_cli_callback_kwargs(flow))
+        response = await _complete_cli_sso_callback_session(**kwargs)
 
     assert response.status_code == 200
-    assert flow["session_data"]["teams"] == ["team-live"]
-    assert [d["team_id"] for d in flow["session_data"]["team_details"]] == ["team-live"]
+    stored: Final = _cached_cli_flow(kwargs["cli_sso_session_cache"])
+    assert isinstance(stored, dict)
+    assert stored["session_data"]["teams"] == ["team-live"]
+    assert [d["team_id"] for d in stored["session_data"]["team_details"]] == ["team-live"]
 
 
 @pytest.mark.asyncio
@@ -9903,7 +9914,7 @@ async def test_cli_completion_fails_the_login_when_team_lookup_fails():
         _complete_cli_sso_callback_session,
     )
 
-    flow = {}
+    kwargs: Final = _cli_callback_kwargs()
     with (
         patch(
             "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
@@ -9919,17 +9930,16 @@ async def test_cli_completion_fails_the_login_when_team_lookup_fails():
         ),
     ):
         with pytest.raises(HTTPException) as exc_info:
-            await _complete_cli_sso_callback_session(**_cli_callback_kwargs(flow))
+            await _complete_cli_sso_callback_session(**kwargs)
 
     assert exc_info.value.status_code == 500
-    assert "session_data" not in flow
+    assert _cached_cli_flow(kwargs["cli_sso_session_cache"]) is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parsed_user_id", ["", "   "])
 async def test_cli_completion_rejects_a_blank_provider_identity_before_db(parsed_user_id: str) -> None:
-    flow: Final = {}
-    defaults: Final = _cli_callback_kwargs(flow)
+    defaults: Final = _cli_callback_kwargs()
     kwargs: Final = {
         **defaults,
         "parsed_openid_result": {**defaults["parsed_openid_result"], "user_id": parsed_user_id},
@@ -9944,14 +9954,13 @@ async def test_cli_completion_rejects_a_blank_provider_identity_before_db(parsed
 
     assert exc_info.value.status_code == 401
     get_user_info_mock.assert_not_awaited()
-    assert "session_data" not in flow
+    assert _cached_cli_flow(kwargs["cli_sso_session_cache"]) is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom_user_id", [None, "", "   ", 424242])
 async def test_cli_completion_signs_a_custom_sso_user_in_as_the_matched_account(custom_user_id: object) -> None:
-    flow: Final = {}
-    defaults: Final = _cli_callback_kwargs(flow)
+    defaults: Final = _cli_callback_kwargs()
     kwargs: Final = {
         **defaults,
         "parsed_openid_result": {**defaults["parsed_openid_result"], "user_id": ""},
@@ -9977,11 +9986,13 @@ async def test_cli_completion_signs_a_custom_sso_user_in_as_the_matched_account(
 
     assert response.status_code == 200
     get_user_info_mock.assert_awaited_once()
-    assert flow["session_data"]["user_id"] == "cli-user-id"
+    stored: Final = _cached_cli_flow(kwargs["cli_sso_session_cache"])
+    assert isinstance(stored, dict)
+    assert stored["session_data"]["user_id"] == "cli-user-id"
 
 
-def _cli_custom_sso_kwargs(flow: dict, custom_user_id: object) -> dict:
-    defaults: Final = _cli_callback_kwargs(flow)
+def _cli_custom_sso_kwargs(custom_user_id: object) -> dict:
+    defaults: Final = _cli_callback_kwargs()
     return {
         **defaults,
         "parsed_openid_result": {**defaults["parsed_openid_result"], "user_id": ""},
@@ -9999,8 +10010,7 @@ def _cli_custom_sso_kwargs(flow: dict, custom_user_id: object) -> dict:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom_user_id", [None, "", "   ", "\t", 424242])
 async def test_cli_completion_rejects_a_custom_sso_user_id_that_resolves_no_account(custom_user_id: object) -> None:
-    flow: Final = {}
-    kwargs: Final = _cli_custom_sso_kwargs(flow, custom_user_id)
+    kwargs: Final = _cli_custom_sso_kwargs(custom_user_id)
     get_user_info_mock: Final = AsyncMock(return_value=None)
 
     with (
@@ -10013,14 +10023,12 @@ async def test_cli_completion_rejects_a_custom_sso_user_id_that_resolves_no_acco
     assert exc_info.value.status_code == 401
     assert exc_info.value.detail == "SSO login failed: this sign-in did not resolve to a user id"
     get_user_info_mock.assert_awaited_once()
-    assert "session_data" not in flow
-    kwargs["cli_sso_session_cache"].set_cache.assert_not_called()
+    assert _cached_cli_flow(kwargs["cli_sso_session_cache"]) is None
 
 
 @pytest.mark.asyncio
 async def test_cli_completion_keeps_the_lookup_failure_for_a_custom_sso_user_id() -> None:
-    flow: Final = {}
-    kwargs: Final = _cli_custom_sso_kwargs(flow, "mapped-user-id")
+    kwargs: Final = _cli_custom_sso_kwargs("mapped-user-id")
 
     with (
         patch("litellm.proxy.proxy_server.user_custom_sso", _custom_sso_returning_user_id("mapped-user-id")),
@@ -10031,14 +10039,13 @@ async def test_cli_completion_keeps_the_lookup_failure_for_a_custom_sso_user_id(
 
     assert exc_info.value.status_code == 500
     assert exc_info.value.detail == "Failed to retrieve user information from SSO"
-    assert "session_data" not in flow
+    assert _cached_cli_flow(kwargs["cli_sso_session_cache"]) is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("user_id", ["", "   "])
 async def test_cli_completion_rejects_blank_database_identity_before_session(user_id: str) -> None:
-    flow: Final = {}
-    kwargs: Final = _cli_callback_kwargs(flow)
+    kwargs: Final = _cli_callback_kwargs()
     get_user_info_mock: Final = AsyncMock(return_value=LiteLLM_UserTable(user_id=user_id))
 
     with (
@@ -10048,8 +10055,7 @@ async def test_cli_completion_rejects_blank_database_identity_before_session(use
         await _complete_cli_sso_callback_session(**kwargs)
 
     assert exc_info.value.status_code == 401
-    assert "session_data" not in flow
-    kwargs["cli_sso_session_cache"].set_cache.assert_not_called()
+    assert _cached_cli_flow(kwargs["cli_sso_session_cache"]) is None
 
 
 @pytest.mark.asyncio
@@ -10319,8 +10325,7 @@ async def test_cli_sign_in_enrolls_only_verified_subjects_before_completing(
     from litellm.proxy.management_endpoints import ui_sso
     from litellm.types.proxy.agent_identity import MicrosoftInteractiveSubject
 
-    flow: Final[dict[str, object]] = {}
-    kwargs: Final = _cli_callback_kwargs(flow)
+    kwargs: Final = _cli_callback_kwargs()
     subject: Final = MicrosoftInteractiveSubject(issuer="issuer", tenant_id="tenant", oid="subject")
     kwargs["request"].scope = {"litellm_microsoft_interactive_subject": subject if trusted else subject.model_dump()}
     table: Final = kwargs["prisma_client"].writer_db.litellm_verifiedsubject
@@ -10335,11 +10340,13 @@ async def test_cli_sign_in_enrolls_only_verified_subjects_before_completing(
         with pytest.raises(HTTPException) as error:
             await ui_sso._complete_cli_sso_callback_session(**kwargs)
         assert error.value.status_code == 503
-        assert "sso_complete" not in flow
+        assert _cached_cli_flow(kwargs["cli_sso_session_cache"]) is None
         return
     response: Final = await ui_sso._complete_cli_sso_callback_session(**kwargs)
     assert response.status_code == 200
-    assert flow["session_data"]["user_id"] == "cli-user-id"
+    stored: Final = _cached_cli_flow(kwargs["cli_sso_session_cache"])
+    assert isinstance(stored, dict)
+    assert stored["session_data"]["user_id"] == "cli-user-id"
     if trusted:
         table.upsert.assert_awaited_once_with(
             where={"issuer_tenant_id_oid": {"issuer": "issuer", "tenant_id": "tenant", "oid": "subject"}},

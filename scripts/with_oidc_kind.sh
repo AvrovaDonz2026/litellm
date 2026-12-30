@@ -25,7 +25,7 @@ kind create cluster --name "$cluster" --image kindest/node:v1.34.11 --wait 2m
 dex=ghcr.io/dexidp/dex:v2.44.0
 python=python:3.12-slim
 for image in "$python" "$dex"; do
-    docker pull "$image" || docker image inspect "$image" --format 'Using local base image {{.Id}}'
+    docker image inspect "$image" --format 'Using local base image {{.Id}}' 2>/dev/null || docker pull "$image"
 done
 kind load docker-image --name "$cluster" "$dex" "$python"
 

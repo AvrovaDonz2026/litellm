@@ -4045,10 +4045,10 @@ class SSOAuthenticationHandler:
 
         prisma_client: Final = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
         user_email: Final = user_defined_values["user_email"]
-        user_id: Final = _require_sso_user_id(user_defined_values["user_id"])
+        requested_user_id: Final = _require_sso_user_id(user_defined_values["user_id"])
         user_role: Final = await check_and_update_if_proxy_admin_id(
             user_role=user_defined_values["user_role"] or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
-            user_id=user_id,
+            user_id=requested_user_id,
             prisma_client=prisma_client,
         )
         if check_is_admin_only_access(ui_access_mode or {}) and not has_admin_ui_access(user_role):
@@ -4064,12 +4064,13 @@ class SSOAuthenticationHandler:
             spend=0,
             team_id="litellm-dashboard",
             models=user_defined_values["models"],
-            user_id=user_id,
+            user_id=requested_user_id,
             user_email=user_defined_values["user_email"],
             user_role=user_role,
             table_name="key",
         )
 
+        user_id: Final = _require_sso_user_id(response.get("user_id", requested_user_id))
         key = response["token"]
         if oidc_base_url is None:
             from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
