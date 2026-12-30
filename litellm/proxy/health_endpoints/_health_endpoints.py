@@ -1971,9 +1971,10 @@ async def health_readiness(response: Response):
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return {"status": "shutting_down"}
 
-    if os.getenv("LITELLM_REQUIRE_OIDC") == "true":
+    from litellm.proxy.sso import is_oidc_required, oidc_readiness_errors
+
+    if is_oidc_required():
         from litellm.proxy.proxy_server import master_key
-        from litellm.proxy.sso import oidc_readiness_errors
 
         if not master_key or oidc_readiness_errors() or await _resolve_public_readiness_db(response) != "connected":
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE

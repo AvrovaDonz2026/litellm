@@ -11,6 +11,10 @@ def is_oidc_enabled() -> bool:
     return bool(os.getenv("OIDC_ISSUER", "").strip())
 
 
+def is_oidc_required() -> bool:
+    return os.getenv("LITELLM_REQUIRE_OIDC", "").strip().lower() in {"1", "true", "yes"}
+
+
 def is_https_url(value: object) -> bool:
     if not isinstance(value, str):
         return False
@@ -36,9 +40,19 @@ class OIDCSettings(BaseModel):
     client_secret: str = Field(min_length=1, repr=False)
 
     initial_budget: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    scope: str = "openid email profile"
+    groups_claim: str = "groups"
     admin_group: str = ""
     default_team_id: str = ""
     proxy_admin_id: str = ""
+
+    @field_validator("scope")
+    @classmethod
+    def validate_scope(cls, value: str) -> str:
+        normalized: Final = " ".join(value.split())
+        if "openid" not in normalized.split():
+            raise ValueError("Expected an OIDC scope containing openid")
+        return normalized
 
     @field_validator("issuer", "redirect_uri")
     @classmethod
@@ -72,13 +86,15 @@ def oidc_settings() -> OIDCSettings | tuple[str, ...]:
                 client_id=os.getenv("OIDC_CLIENT_ID", "").strip(),
                 client_secret=os.getenv("OIDC_CLIENT_SECRET", "").strip(),
                 initial_budget=os.getenv("OIDC_INITIAL_BUDGET", "").strip() or None,
+                scope=os.getenv("OIDC_SCOPE", "").strip() or "openid email profile",
+                groups_claim=os.getenv("OIDC_GROUPS_CLAIM", "").strip() or "groups",
                 admin_group=os.getenv("OIDC_ADMIN_GROUP", "").strip(),
                 default_team_id=os.getenv("OIDC_DEFAULT_TEAM_ID", "").strip(),
                 proxy_admin_id=os.getenv("PROXY_ADMIN_ID", "").strip(),
             )
         )
     except ValidationError as error:
-        return tuple(f"OIDC_{str(item['loc'][0]).upper()}" for item in error.errors(include_input=False))
+        return tuple(dict.fromkeys(f"OIDC_{str(item['loc'][0]).upper()}" for item in error.errors(include_input=False)))
 
 
 def require_oidc_settings() -> OIDCSettings:

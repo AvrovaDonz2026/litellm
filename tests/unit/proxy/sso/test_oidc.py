@@ -295,3 +295,153 @@ async def test_invalid_oidc_configuration_keeps_password_fallback_available(prov
         await sso_readiness()
     assert error.value.status_code == 503
     assert "OIDC_REDIRECT_URI" in error.value.detail["invalid_settings"]
+
+
+async def test_custom_oidc_scope_is_normalized_and_requires_openid(provider, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import sso_readiness
+
+    monkeypatch.setenv("OIDC_SCOPE", "  openid  email  groups ")
+    response = await login()
+    assert response.status_code == 302
+    assert _params(response)["scope"] == "openid email groups"
+
+    monkeypatch.setenv("OIDC_SCOPE", "email profile")
+    with pytest.raises(HTTPException) as login_error:
+        await login()
+    assert login_error.value.status_code == 503
+    assert "OIDC_SCOPE" in str(login_error.value.detail)
+
+    with pytest.raises(HTTPException) as readiness_error:
+        await sso_readiness()
+    assert readiness_error.value.status_code == 503
+    assert "OIDC_SCOPE" in readiness_error.value.detail["invalid_settings"]
+
+
+def test_oidc_settings_deduplicates_invalid_setting_names(provider, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.sso import oidc_settings
+
+    monkeypatch.setenv("OIDC_REDIRECT_URI", "http://proxy.test")
+    errors = oidc_settings()
+    assert isinstance(errors, tuple)
+    assert errors.count("OIDC_REDIRECT_URI") == 1
+
+
+@pytest.mark.parametrize(
+    ("ui_access_mode", "claims_groups", "expected_status", "expected_role"),
+    [
+        ("admin_only", {"realm_access": {"roles": ["admins"]}}, 303, "proxy_admin"),
+        (
+            {"type": "all_proxy_users", "sso_group_jwt_field": "   "},
+            {"realm_access": {"roles": ["admins"]}},
+            303,
+            "proxy_admin",
+        ),
+        (
+            {
+                "type": "restricted_sso_group",
+                "sso_group_jwt_field": "custom.groups",
+                "restricted_sso_group": "allowed",
+            },
+            {"realm_access": {"roles": ["admins"]}, "custom": {"groups": ["allowed"]}},
+            303,
+            "internal_user",
+        ),
+        (
+            {
+                "type": "restricted_sso_group",
+                "sso_group_jwt_field": "custom.groups",
+                "restricted_sso_group": "allowed",
+            },
+            {"realm_access": {"roles": ["admins"]}},
+            403,
+            None,
+        ),
+    ],
+)
+async def test_oidc_groups_claim_resolves_with_string_blank_and_explicit_ui_access_mode(
+    provider,
+    monkeypatch: pytest.MonkeyPatch,
+    ui_access_mode: object,
+    claims_groups: dict[str, object],
+    expected_status: int,
+    expected_role: str | None,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from litellm.proxy import proxy_server
+    from tests.unit.proxy.auth._user_table import UserTable, prisma_over
+
+    master_key = secrets.token_urlsafe(32)
+    monkeypatch.setenv("OIDC_GROUPS_CLAIM", "realm_access.roles")
+    monkeypatch.setenv("OIDC_ADMIN_GROUP", "admins")
+    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "")
+    monkeypatch.delenv("OIDC_DEFAULT_TEAM_ID", raising=False)
+    monkeypatch.delenv("PROXY_ADMIN_ID", raising=False)
+    monkeypatch.setattr(proxy_server, "master_key", master_key)
+    monkeypatch.setattr(proxy_server, "general_settings", {"ui_access_mode": ui_access_mode})
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(UserTable()))
+    monkeypatch.setattr(proxy_server, "generate_key_helper_fn", AsyncMock(return_value={"token": "ui-key"}))
+    monkeypatch.setattr("litellm.proxy.common_utils.auth_cache_invalidation_pubsub.evict_and_broadcast", AsyncMock())
+
+    login_response = await login()
+    params = _params(login_response)
+    state = _authorize(provider, params)
+    provider["code"] = secrets.token_urlsafe(16)
+    provider["overrides"] = {"email_verified": True, **claims_groups}
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=proxy_server.app),
+        base_url="https://proxy.test",
+        cookies={"oidc_state": _cookie(login_response).value},
+    ) as client:
+        response = await client.get("/sso/callback", params={"code": provider["code"], "state": state})
+
+    assert response.status_code == expected_status
+    if expected_role is not None:
+        session = jwt.decode(response.cookies["token"], master_key, algorithms=["HS256"])
+        assert session["user_role"] == expected_role
+
+
+@pytest.mark.parametrize("raw_flag", ["True", "1", " true ", "yes"])
+async def test_health_readiness_honors_truthy_litellm_require_oidc(
+    provider, monkeypatch: pytest.MonkeyPatch, raw_flag: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.health_endpoints import _health_endpoints
+
+    monkeypatch.setenv("LITELLM_REQUIRE_OIDC", raw_flag)
+    monkeypatch.setattr(proxy_server, "master_key", secrets.token_urlsafe(32))
+    monkeypatch.setattr(_health_endpoints, "_resolve_public_readiness_db", AsyncMock(return_value="connected"))
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=proxy_server.app), base_url="https://proxy.test"
+    ) as client:
+        healthy = await client.get("/health/readiness")
+        assert healthy.status_code == 200
+        assert healthy.json() == {"status": "healthy", "db": "connected"}
+
+        monkeypatch.delenv("OIDC_INITIAL_BUDGET")
+        unhealthy = await client.get("/health/readiness")
+        assert unhealthy.status_code == 503
+        assert unhealthy.json() == {"status": "unhealthy"}
+
+
+async def test_cli_sso_start_rejects_invalid_oidc_without_caching_flow(
+    provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+
+    cache = DualCache()
+    monkeypatch.setenv("OIDC_REDIRECT_URI", "http://proxy.test/sso/callback")
+    monkeypatch.setattr(proxy_server, "cli_sso_session_cache", cache)
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=proxy_server.app), base_url="https://proxy.test"
+    ) as client:
+        response = await client.post("/sso/cli/start")
+
+    assert response.status_code == 503
+    assert [key for key in cache.in_memory_cache.cache_dict if ":flow:cli-" in key] == []

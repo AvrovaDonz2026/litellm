@@ -55,7 +55,7 @@ async def _discover(settings: OIDCSettings) -> _Provider:
         client_id=settings.client_id,
         client_secret=settings.client_secret,
         server_metadata_url=get_well_known_url(settings.issuer, external=True),
-        client_kwargs={"scope": "openid email profile", "code_challenge_method": "S256", "timeout": 10},
+        client_kwargs={"scope": settings.scope, "code_challenge_method": "S256", "timeout": 10},
     )
     try:
         metadata: Final = await app.load_server_metadata()

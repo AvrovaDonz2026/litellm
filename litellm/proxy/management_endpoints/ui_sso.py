@@ -752,6 +752,7 @@ async def cli_sso_start(request: Request):
         use_x_forwarded_for=bool((general_settings or {}).get("use_x_forwarded_for", False)),
     )
 
+    oidc_base_url: Final = require_oidc_settings().public_base_url if is_oidc_enabled() else None
     login_id: Final = f"cli-{secrets.token_urlsafe(24)}"
     poll_secret: Final = secrets.token_urlsafe(32)
     user_code: Final = _generate_cli_sso_user_code()
@@ -768,9 +769,7 @@ async def cli_sso_start(request: Request):
     verification_uri_complete: Final[str | None] = (
         (
             get_custom_url(
-                request_base_url=require_oidc_settings().public_base_url
-                if is_oidc_enabled()
-                else str(request.base_url),
+                request_base_url=oidc_base_url or str(request.base_url),
                 route="sso/key/generate",
             )
             + "?"
@@ -2259,7 +2258,7 @@ async def _oidc_callback(request: Request) -> Response:
     raw_mode: Final = general_settings_view().get("ui_access_mode")
     mode: Final = raw_mode if isinstance(raw_mode, str) else as_str_mapping(raw_mode)
     field: Final = mode.get("sso_group_jwt_field") if isinstance(mode, Mapping) else None
-    group_field: Final = field if isinstance(field, str) and field else "groups"
+    group_field: Final = field.strip() if isinstance(field, str) and field.strip() else settings.groups_claim
     if isinstance(mode, Mapping) and mode.get("type") == "restricted_sso_group":
         required: Final = mode.get("restricted_sso_group")
         if not isinstance(required, str) or required.strip() not in groups_from_claims(claims, group_field):
